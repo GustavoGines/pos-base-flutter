@@ -2,6 +2,12 @@
 Todos los cambios notables de la aplicacion movil de Android estan documentados aqui.
 
 
+## [2.2.1] - 2026-11-26
+### Evolución Integral Caja4U Móvil v2.2.1
+- **Clientes Ágiles y Facturación ARCA:** Alta y edición rápida de clientes sin DNI obligatorio con búsqueda instantánea por teléfono y compatibilidad plena con emisión fiscal Factura A, B y C.
+- **Polirrubro Inteligente y Modo Exploración:** Aislamiento preciso de perfiles operativos según los rubros contratados en planes mixtos y sincronización transparente con el Modo Exploración de prueba.
+- **Modo Técnico y Estabilidad:** Alternancia limpia de canal en Configuración de Red (7 toques con reversión segura a canal Estable) y mejoras generales de rendimiento y conectividad.
+
 ## [2.1.1] - 2026-11-20
 ### Identidad Caja4U Móvil y Experiencia Visual
 - Actualización completa a identidad corporativa **Caja4U Móvil • by Dev4U** con pantalla de inicio animada, íconos adaptativos y mejoras visuales en el catálogo y punto de venta móvil.

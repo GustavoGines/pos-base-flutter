@@ -698,9 +698,21 @@ class _VatSalesReportViewState extends State<VatSalesReportView> {
                                                   style: const TextStyle(fontWeight: FontWeight.w700, fontSize: 12.2),
                                                   overflow: TextOverflow.ellipsis,
                                                 ),
-                                                Text(
-                                                  'Doc: ${(v['doc_number'] ?? '0')} · ${(v['receiver_tax_condition'] ?? 'Consumidor Final')}',
-                                                  style: const TextStyle(fontSize: 10.8, color: Color(0xFF64748B)),
+                                                Builder(
+                                                  builder: (_) {
+                                                    final rawDoc = (v['doc_number'] ?? '').toString().trim();
+                                                    final docType = int.tryParse((v['doc_type'] ?? '').toString()) ?? 0;
+                                                    final hasDoc = docType != 99 &&
+                                                        rawDoc.isNotEmpty &&
+                                                        rawDoc != '0' &&
+                                                        rawDoc != '---' &&
+                                                        rawDoc.toLowerCase() != 'null';
+                                                    final condLabel = (v['receiver_tax_condition'] ?? 'Consumidor Final').toString();
+                                                    return Text(
+                                                      hasDoc ? 'Doc: $rawDoc · $condLabel' : 'Sin documento · $condLabel',
+                                                      style: const TextStyle(fontSize: 10.8, color: Color(0xFF64748B)),
+                                                    );
+                                                  },
                                                 ),
                                               ],
                                             ),

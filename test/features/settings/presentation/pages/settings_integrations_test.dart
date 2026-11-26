@@ -237,6 +237,23 @@ class FakeIntegrationsSettingsProvider extends ChangeNotifier implements Setting
   Future<void> loadSettings({bool isSilent = false}) async {}
 
   @override
+  Map<String, dynamic>? get demoStatus => null;
+  @override
+  Future<Map<String, dynamic>> fetchDemoStatus({bool silent = true}) async => {
+        'success': true,
+        'demo_mode_active': _settings?.demoModeActive ?? false,
+        'is_trial': _settings?.isTrial ?? false,
+        'is_fresh_empty_store': _settings?.isFreshEmptyStore ?? true,
+        'has_fiscal_block': false,
+        'counts': const {
+          'products': 0,
+          'sales': 0,
+          'customers': 0,
+          'suppliers': 0,
+        },
+      };
+
+  @override
   dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
 }
 
@@ -840,6 +857,82 @@ void main() {
 
       // AdminPinDialog is displayed!
       expect(find.byType(AdminPinDialog), findsOneWidget);
+    });
+
+    testWidgets(
+        'Suscripción: 7 toques en versión abren Modo Técnico (beta) y 7 toques más lo ocultan volviendo a stable, además de mostrar Datos de Ejemplo en Trial',
+        (tester) async {
+      tester.view.physicalSize = const Size(1280, 900);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(() => tester.view.resetPhysicalSize());
+
+      final settingsProv = FakeIntegrationsSettingsProvider(
+        settings: const BusinessSettings(
+          companyName: 'Gusty Prueba',
+          licenseStatus: 'active',
+          licensePlanType: 'premium',
+          isTrial: true,
+          demoModeActive: false,
+          isFreshEmptyStore: true,
+          businessType: 'hardware_store',
+        ),
+      );
+
+      await tester.pumpWidget(buildSettingsScreenApp(settingsProv: settingsProv));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 100));
+
+      await tester.tap(find.text('Suscripción'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 350));
+
+      // Tarjeta de Datos de Ejemplo visible directamente dentro de Suscripción
+      expect(
+        find.byKey(const Key('subscription_demo_seed_btn')),
+        findsOneWidget,
+      );
+
+      // Inicialmente Modo Técnico está oculto
+      expect(
+        find.text('Canal de actualizaciones (Modo Técnico)'),
+        findsNothing,
+      );
+
+      final versionText = find.textContaining('Versión actual del sistema:');
+      await tester.ensureVisible(versionText);
+      await tester.pump();
+
+      // 7 toques desbloquean Modo Técnico y activan canal beta
+      for (int i = 0; i < 7; i++) {
+        await tester.tap(versionText);
+        await tester.pump(const Duration(milliseconds: 50));
+      }
+      await tester.pump(const Duration(milliseconds: 350));
+
+      expect(
+        find.text('Canal de actualizaciones (Modo Técnico)'),
+        findsOneWidget,
+      );
+      final prefsAfterUnlock = await SharedPreferences.getInstance();
+      expect(prefsAfterUnlock.getString('update_channel'), 'beta');
+
+      // Otros 7 toques ocultan Modo Técnico y restauran canal stable
+      await tester.ensureVisible(versionText);
+      await tester.pump();
+      for (int i = 0; i < 7; i++) {
+        await tester.tap(versionText);
+        await tester.pump(const Duration(milliseconds: 50));
+      }
+      await tester.pump(const Duration(milliseconds: 350));
+
+      expect(
+        find.text('Canal de actualizaciones (Modo Técnico)'),
+        findsNothing,
+      );
+      expect(prefsAfterUnlock.getString('update_channel'), 'stable');
+
+      // Drenar timer de 3s para no dejar timers pendientes al desmontar
+      await tester.pump(const Duration(seconds: 4));
     });
   });
 }

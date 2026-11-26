@@ -13,8 +13,11 @@ import 'package:frontend_desktop/features/customers/providers/customer_provider.
 import 'package:frontend_desktop/features/offers/presentation/providers/offer_provider.dart';
 import 'package:frontend_desktop/features/pos/presentation/providers/pos_provider.dart';
 import 'package:frontend_desktop/features/reports/presentation/providers/inventory_alerts_provider.dart';
+import 'package:frontend_desktop/features/reports/presentation/providers/reports_provider.dart';
+import 'package:frontend_desktop/features/sales_history/presentation/providers/sales_history_provider.dart';
 import 'package:frontend_desktop/features/settings/presentation/providers/settings_provider.dart';
 import 'package:frontend_desktop/features/suppliers/providers/supplier_provider.dart';
+import 'package:frontend_desktop/features/trash/providers/trash_provider.dart';
 
 /// Coordina la carga y limpieza del Modo Exploración Demo y re-hidrata
 /// todos los providers en memoria para evitar datos obsoletos en pantalla.
@@ -42,6 +45,13 @@ class DemoEnvironmentCoordinator {
     final offerProv = _maybeRead<OfferProvider>(context);
     final expenseCatProv = _maybeRead<ExpenseCategoryProvider>(context);
     final alertsProv = _maybeRead<InventoryAlertsProvider>(context);
+    final reportsProv = _maybeRead<ReportsProvider>(context);
+    final salesHistoryProv = _maybeRead<SalesHistoryProvider>(context);
+    final trashProv = _maybeRead<TrashProvider>(context);
+
+    reportsProv?.clearCachedData();
+    salesHistoryProv?.clearCachedData();
+    trashProv?.clearCachedData();
 
     if (isReset && localTerminal != null) {
       await localTerminal.clearDemoExplorationState();
@@ -132,26 +142,58 @@ class DemoEnvironmentCoordinator {
     );
     return res;
   }
+
+  static Future<Map<String, dynamic>> prepareCleanTrialAndHydrateResult(
+    BuildContext context, {
+    required String adminPin,
+    required String confirmationText,
+  }) async {
+    final settingsProv = context.read<SettingsProvider>();
+    final res = await settingsProv.prepareCleanTrialEnvironment(
+      adminPin: adminPin,
+      confirmationText: confirmationText,
+    );
+
+    if (res['success'] != true || !context.mounted) {
+      return res;
+    }
+
+    await _hydrateAllProviders(context, isReset: true);
+    if (!context.mounted) return res;
+
+    SnackBarService.success(
+      context,
+      res['message']?.toString() ??
+          'Base de prueba reiniciada. Ya podés elegir cómo comenzar tu evaluación.',
+    );
+    return res;
+  }
 }
 
-/// Invitación inicial mostrada una única vez a administradores cuando abren
-/// una licencia Demo 15 días con catálogo y ventas completamente vacíos.
+/// Invitación inicial mostrada a administradores cuando abren una licencia en
+/// período de prueba (15/30+ días) con catálogo y ventas completamente vacíos.
 class DemoOnboardingDialog extends StatefulWidget {
   final BusinessVerticalProfile verticalProfile;
+  final int? trialDays;
 
   const DemoOnboardingDialog({
     super.key,
     required this.verticalProfile,
+    this.trialDays,
   });
 
   static Future<void> show(
     BuildContext context, {
     required BusinessVerticalProfile verticalProfile,
+    int? trialDays,
   }) {
     return showDialog<void>(
       context: context,
       barrierDismissible: false,
-      builder: (_) => DemoOnboardingDialog(verticalProfile: verticalProfile),
+      builder: (_) => DemoOnboardingDialog(
+        verticalProfile: verticalProfile,
+        trialDays: trialDays,
+      ),
     );
   }
 
@@ -196,12 +238,28 @@ class _DemoOnboardingDialogState extends State<DemoOnboardingDialog> {
     Navigator.of(context).pop();
   }
 
+  int? _resolveEffectiveTrialDays(BuildContext context) {
+    if (widget.trialDays != null && widget.trialDays! > 0) {
+      return widget.trialDays;
+    }
+    try {
+      final days =
+          context.read<SettingsProvider?>()?.settings?.remainingLicenseDays;
+      if (days != null && days > 0) return days;
+    } catch (_) {}
+    return null;
+  }
+
   @override
   Widget build(BuildContext context) {
     final profile = widget.verticalProfile;
+    final resolvedDays = _resolveEffectiveTrialDays(context);
+    final welcomeTitle = resolvedDays != null
+        ? '¡Bienvenido a tu prueba gratuita de $resolvedDays ${resolvedDays == 1 ? 'día' : 'días'}!'
+        : '¡Bienvenido a tu período de prueba gratuita!';
 
     return AppModalShell(
-      title: '¡Bienvenido a tu prueba gratuita de 15 días!',
+      title: welcomeTitle,
       subtitle: 'Elegí cómo empezar en tu rubro (${profile.displayLabel})',
       icon: Icons.rocket_launch_rounded,
       accent: AppModalAccent.indigo,
@@ -239,7 +297,7 @@ class _DemoOnboardingDialogState extends State<DemoOnboardingDialog> {
             accentColor: AppColors.teal,
             title: 'Empezar a cargar mi negocio real',
             subtitle:
-                'Mantiene la base completamente vacía para que cargues tus productos, clientes y stock reales desde el primer día. Mientras no cargues datos, podrás activar los de ejemplo desde Ajustes > General.',
+                'Mantiene la base completamente vacía para que cargues tus productos, clientes y stock reales desde el primer día. Mientras no cargues datos, podrás activar los de ejemplo desde Configuración > Suscripción.',
             onTap: _isBusy ? null : _handleStartClean,
           ),
           if (_errorMessage != null) ...[
@@ -838,6 +896,274 @@ class _ScopeBox extends StatelessWidget {
             ),
         ],
       ),
+    );
+  }
+}
+
+/// Diálogo blindado para reiniciar una instalación en período de prueba (Trial)
+/// que conservaba historial no fiscal previo (ej. notebook de evaluación reutilizada),
+/// exigiendo escribir `REINICIAR PRUEBA` + PIN de Administrador.
+class DemoPrepareCleanTrialDialog extends StatefulWidget {
+  const DemoPrepareCleanTrialDialog({super.key});
+
+  static Future<bool?> show(BuildContext context) {
+    return showDialog<bool>(
+      context: context,
+      barrierDismissible: false,
+      builder: (_) => const DemoPrepareCleanTrialDialog(),
+    );
+  }
+
+  @override
+  State<DemoPrepareCleanTrialDialog> createState() =>
+      _DemoPrepareCleanTrialDialogState();
+}
+
+class _DemoPrepareCleanTrialDialogState
+    extends State<DemoPrepareCleanTrialDialog> {
+  final TextEditingController _confirmCtrl = TextEditingController();
+  final TextEditingController _pinCtrl = TextEditingController();
+
+  Map<String, dynamic>? _statusData;
+  bool _loadingStatus = true;
+  bool _isSubmitting = false;
+  String? _errorMessage;
+
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addPostFrameCallback((_) => _loadStatus());
+  }
+
+  @override
+  void dispose() {
+    _confirmCtrl.dispose();
+    _pinCtrl.dispose();
+    super.dispose();
+  }
+
+  Future<void> _loadStatus() async {
+    final settingsProv = context.read<SettingsProvider>();
+    final res = await settingsProv.fetchDemoStatus(silent: true);
+    if (!mounted) return;
+    setState(() {
+      _loadingStatus = false;
+      _statusData = res['success'] == true ? res : settingsProv.demoStatus;
+    });
+  }
+
+  bool get _hasFiscalBlock => _statusData?['has_fiscal_block'] == true;
+
+  bool get _canSubmit {
+    if (_isSubmitting || _hasFiscalBlock) return false;
+    final wordOk =
+        _confirmCtrl.text.trim().toUpperCase() == 'REINICIAR PRUEBA';
+    final pinOk = _pinCtrl.text.trim().length >= 4;
+    return wordOk && pinOk;
+  }
+
+  Future<void> _submitPrepareClean() async {
+    if (!_canSubmit) return;
+    setState(() {
+      _isSubmitting = true;
+      _errorMessage = null;
+    });
+
+    final res =
+        await DemoEnvironmentCoordinator.prepareCleanTrialAndHydrateResult(
+      context,
+      adminPin: _pinCtrl.text.trim(),
+      confirmationText: _confirmCtrl.text.trim(),
+    );
+
+    if (!mounted) return;
+    if (res['success'] == true) {
+      Navigator.of(context).pop(true);
+    } else {
+      setState(() {
+        _isSubmitting = false;
+        _errorMessage = res['message']?.toString() ??
+            'No se pudo reiniciar la base de prueba.';
+      });
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final counts =
+        (_statusData?['counts'] as Map<String, dynamic>?) ?? const {};
+    final productsCount = (counts['products'] as num?)?.toInt() ?? 0;
+    final trashedProducts = (counts['trashed_products'] as num?)?.toInt() ?? 0;
+    final salesCount = (counts['sales'] as num?)?.toInt() ?? 0;
+    final customersCount = (counts['customers'] as num?)?.toInt() ?? 0;
+    final suppliersCount = (counts['suppliers'] as num?)?.toInt() ?? 0;
+
+    return AppModalShell(
+      title: 'Preparar base limpia para período de prueba',
+      subtitle:
+          'Elimina datos operativos previos (no fiscales) para elegir cómo iniciar la evaluación',
+      icon: Icons.restart_alt_rounded,
+      accent: AppModalAccent.indigo,
+      maxWidth: 600,
+      showCloseButton: !_isSubmitting,
+      body: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          if (_loadingStatus)
+            const Padding(
+              padding: EdgeInsets.only(bottom: 12),
+              child: LinearProgressIndicator(minHeight: 3),
+            ),
+          Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Expanded(
+                child: _ScopeBox(
+                  title: 'Historial previo que se borrará',
+                  color: const Color(0xFFB45309),
+                  bgColor: const Color(0xFFFFFBEB),
+                  items: [
+                    'Productos activos ($productsCount)${trashedProducts > 0 ? " + Papelera ($trashedProducts)" : ""}',
+                    'Ventas, turnos y movimientos ($salesCount)',
+                    'Clientes ($customersCount) y proveedores ($suppliersCount)',
+                    'Presupuestos, remitos y cheques previos',
+                  ],
+                ),
+              ),
+              const SizedBox(width: 10),
+              const Expanded(
+                child: _ScopeBox(
+                  title: 'Qué queda 100% intacto',
+                  color: Color(0xFF15803D),
+                  bgColor: Color(0xFFF0FDF4),
+                  items: [
+                    'Licencia en prueba y datos del comercio',
+                    'Usuarios, PINes y permisos',
+                    'Impresora, balanza y punto AFIP',
+                    'Copia preventiva SQL automática en servidor',
+                  ],
+                ),
+              ),
+            ],
+          ),
+          if (_hasFiscalBlock) ...[
+            const SizedBox(height: 10),
+            Container(
+              width: double.infinity,
+              padding: const EdgeInsets.all(10),
+              decoration: BoxDecoration(
+                color: const Color(0xFFFEF2F2),
+                borderRadius: BorderRadius.circular(8),
+                border: Border.all(color: const Color(0xFFFCA5A5)),
+              ),
+              child: const Text(
+                'Bloqueo de seguridad tributaria: existen comprobantes electrónicos emitidos ante ARCA, por lo que no se permite reiniciar esta base automáticamente.',
+                style: TextStyle(
+                  fontSize: 12.5,
+                  fontWeight: FontWeight.w700,
+                  color: Color(0xFF991B1B),
+                ),
+              ),
+            ),
+          ],
+          const SizedBox(height: 14),
+          Row(
+            children: [
+              Expanded(
+                flex: 6,
+                child: TextField(
+                  key: const Key('prepare_clean_trial_confirm_field'),
+                  controller: _confirmCtrl,
+                  enabled: !_isSubmitting && !_hasFiscalBlock,
+                  textCapitalization: TextCapitalization.characters,
+                  onChanged: (_) => setState(() {}),
+                  decoration: const InputDecoration(
+                    labelText: 'Escribí REINICIAR PRUEBA',
+                    hintText: 'REINICIAR PRUEBA',
+                    isDense: true,
+                    border: OutlineInputBorder(),
+                  ),
+                ),
+              ),
+              const SizedBox(width: 12),
+              Expanded(
+                flex: 4,
+                child: TextField(
+                  key: const Key('prepare_clean_trial_pin_field'),
+                  controller: _pinCtrl,
+                  enabled: !_isSubmitting && !_hasFiscalBlock,
+                  obscureText: true,
+                  keyboardType: TextInputType.number,
+                  inputFormatters: [FilteringTextInputFormatter.digitsOnly],
+                  maxLength: 8,
+                  onChanged: (_) => setState(() {}),
+                  onSubmitted: (_) => _submitPrepareClean(),
+                  decoration: const InputDecoration(
+                    labelText: 'PIN Admin',
+                    hintText: '••••',
+                    counterText: '',
+                    isDense: true,
+                    border: OutlineInputBorder(),
+                  ),
+                ),
+              ),
+            ],
+          ),
+          if (_errorMessage != null) ...[
+            const SizedBox(height: 10),
+            Container(
+              width: double.infinity,
+              padding: const EdgeInsets.all(10),
+              decoration: BoxDecoration(
+                color: const Color(0xFFFEF2F2),
+                borderRadius: BorderRadius.circular(8),
+                border: Border.all(color: const Color(0xFFFCA5A5)),
+              ),
+              child: Text(
+                _errorMessage!,
+                style: const TextStyle(
+                  fontSize: 12.5,
+                  fontWeight: FontWeight.w600,
+                  color: Color(0xFF991B1B),
+                ),
+              ),
+            ),
+          ],
+        ],
+      ),
+      footerLeading: const Text(
+        'Al terminar podrás elegir entre Datos de Ejemplo o Negocio Real.',
+        style: TextStyle(fontSize: 11.5, color: AppColors.textSecondary),
+      ),
+      footerActions: [
+        TextButton(
+          onPressed:
+              _isSubmitting ? null : () => Navigator.of(context).pop(false),
+          child: const Text('Cancelar'),
+        ),
+        ElevatedButton.icon(
+          key: const Key('prepare_clean_trial_submit_btn'),
+          onPressed: _canSubmit ? _submitPrepareClean : null,
+          icon: _isSubmitting
+              ? const SizedBox(
+                  width: 16,
+                  height: 16,
+                  child: CircularProgressIndicator(
+                    strokeWidth: 2,
+                    color: Colors.white,
+                  ),
+                )
+              : const Icon(Icons.restart_alt_rounded, size: 18),
+          label: Text(
+            _isSubmitting ? 'Reiniciando...' : 'Reiniciar y elegir inicio',
+          ),
+          style: ElevatedButton.styleFrom(
+            backgroundColor: AppColors.indigo,
+            foregroundColor: Colors.white,
+          ),
+        ),
+      ],
     );
   }
 }

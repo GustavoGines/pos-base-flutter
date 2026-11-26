@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'package:archive/archive_io.dart';
@@ -105,6 +106,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
 
   // Developer Mode
   int _versionTaps = 0;
+  Timer? _versionTapResetTimer;
   String _currentChannel = 'stable';
   bool _devChannelUnlocked = false;
 
@@ -278,6 +280,10 @@ class _SettingsScreenState extends State<SettingsScreen> {
           auth != null && (auth.isAdmin || auth.hasPermission(AppPermissions.manageSettings));
       if (canManageSettings) {
         _loadIntegrationsData();
+      }
+      if (auth?.isAdmin == true &&
+          (settings?.isTrial == true || provider.safeIsDemoModeActive)) {
+        provider.fetchDemoStatus().catchError((_) => <String, dynamic>{});
       }
     });
   }
@@ -1851,6 +1857,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
 
   @override
   void dispose() {
+    _versionTapResetTimer?.cancel();
     _companyNameCtrl.dispose();
     _addressCtrl.dispose();
     _phoneCtrl.dispose();
@@ -2055,6 +2062,35 @@ class _SettingsScreenState extends State<SettingsScreen> {
     return dictionary[key] ?? featureCode.toUpperCase();
   }
 
+  Future<void> _maybePromptTrialOnboardingAfterSync(
+    SettingsProvider provider,
+  ) async {
+    bool isAdmin = false;
+    try {
+      isAdmin = context.read<AuthProvider?>()?.isAdmin == true;
+    } catch (_) {}
+    if (!isAdmin || !mounted) return;
+
+    final settings = provider.settings;
+    if (settings?.isTrial == true || provider.safeIsDemoModeActive) {
+      await provider.fetchDemoStatus().catchError((_) => <String, dynamic>{});
+    }
+    if (!mounted) return;
+
+    final updated = provider.settings;
+    if (updated != null &&
+        updated.isTrial &&
+        updated.isFreshEmptyStore &&
+        !updated.demoOnboardingDismissed &&
+        !updated.demoModeActive) {
+      await DemoOnboardingDialog.show(
+        context,
+        verticalProfile: provider.safeVerticalProfile,
+        trialDays: updated.remainingLicenseDays,
+      );
+    }
+  }
+
   Future<void> _activateLicense() async {
     final key = _licenseKeyCtrl.text.trim();
     if (key.isEmpty) {
@@ -2072,6 +2108,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
       _licenseKeyCtrl.clear();
       SnackBarService.success(
           context, '✅ Licencia activada: ${newPlan.toUpperCase()}');
+      await _maybePromptTrialOnboardingAfterSync(provider);
     } catch (e) {
       if (!mounted) return;
       SnackBarService.error(
@@ -2091,6 +2128,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
       await provider.syncLicenseWithServer(activeUrl);
       if (!mounted) return;
       SnackBarService.success(context, '✅ Permisos sincronizados.');
+      await _maybePromptTrialOnboardingAfterSync(provider);
     } catch (e) {
       if (!mounted) return;
       SnackBarService.error(
@@ -2120,7 +2158,10 @@ class _SettingsScreenState extends State<SettingsScreen> {
     }
   }
 
-  Future<void> _switchUpdateChannel(String newChannel) async {
+  Future<void> _switchUpdateChannel(
+    String newChannel, {
+    String? overrideMessage,
+  }) async {
     final normalized = newChannel == 'beta' ? 'beta' : 'stable';
     setState(() {
       _currentChannel = normalized;
@@ -2132,6 +2173,10 @@ class _SettingsScreenState extends State<SettingsScreen> {
         allowInDebug: true,
       );
       if (!mounted) return;
+      if (overrideMessage != null) {
+        SnackBarService.info(context, overrideMessage);
+        return;
+      }
       final label = normalized == 'beta' ? 'Beta' : 'Estable (Stable)';
       if (result.hasAny) {
         final targetVer =
@@ -2160,12 +2205,31 @@ class _SettingsScreenState extends State<SettingsScreen> {
 
   Future<void> _handleVersionTap() async {
     if (_isCheckingUpdate) return;
+    _versionTapResetTimer?.cancel();
+    _versionTapResetTimer = Timer(const Duration(seconds: 3), () {
+      _versionTaps = 0;
+    });
     _versionTaps++;
     if (_versionTaps >= 7) {
+      _versionTapResetTimer?.cancel();
       _versionTaps = 0;
-      setState(() => _devChannelUnlocked = true);
-      final newChannel = _currentChannel == 'stable' ? 'beta' : 'stable';
-      await _switchUpdateChannel(newChannel);
+      final bool isPanelVisible =
+          _devChannelUnlocked || _currentChannel == 'beta';
+      if (!isPanelVisible) {
+        setState(() => _devChannelUnlocked = true);
+        await _switchUpdateChannel('beta');
+      } else {
+        setState(() => _devChannelUnlocked = false);
+        if (_currentChannel == 'beta') {
+          await _switchUpdateChannel(
+            'stable',
+            overrideMessage:
+                'Modo Técnico ocultado · Canal Estable restaurado.',
+          );
+        } else {
+          SnackBarService.info(context, 'Modo Técnico ocultado.');
+        }
+      }
     }
   }
 
@@ -4967,30 +5031,79 @@ class _SettingsScreenState extends State<SettingsScreen> {
     );
   }
 
-  Widget _buildDemoEnvironmentSection(SettingsProvider provider) {
+  Widget _buildDemoEnvironmentSection(
+    SettingsProvider provider, {
+    bool showTrailingDivider = true,
+    String keyScope = 'general',
+  }) {
     bool isAdmin = false;
     try {
-      isAdmin = context.read<AuthProvider>().isAdmin;
+      isAdmin = context.read<AuthProvider?>()?.isAdmin == true;
     } catch (_) {}
     final bool isDemoActive = provider.safeIsDemoModeActive;
-    final bool isEmptyTrial = (provider.settings?.isTrial == true) &&
-        provider.safeIsFreshEmptyTrialStore;
+    final bool isTrial = provider.settings?.isTrial == true;
+    final bool isEmptyTrial = isTrial && provider.safeIsFreshEmptyTrialStore;
 
-    if (!isAdmin || (!isDemoActive && !isEmptyTrial)) {
+    if (!isAdmin || (!isDemoActive && !isTrial)) {
       return const SizedBox.shrink();
     }
 
-    final Color accentColor =
-        isDemoActive ? const Color(0xFFB45309) : AppColors.indigo;
-    final Color bgColor =
-        isDemoActive ? const Color(0xFFFFFBEB) : const Color(0xFFEEF2FF);
-    final Color borderColor =
-        isDemoActive ? const Color(0xFFFCD34D) : const Color(0xFFC7D2FE);
+    Map<String, dynamic>? statusMap;
+    try {
+      statusMap = provider.demoStatus;
+    } catch (_) {}
+    final counts = (statusMap?['counts'] as Map<String, dynamic>?) ?? const {};
+    final hasFiscalBlock = statusMap?['has_fiscal_block'] == true;
+    final productsCount = (counts['products'] as num?)?.toInt() ?? 0;
+    final salesCount = (counts['sales'] as num?)?.toInt() ?? 0;
+    final customersCount = (counts['customers'] as num?)?.toInt() ?? 0;
+    final suppliersCount = (counts['suppliers'] as num?)?.toInt() ?? 0;
+
+    final Color accentColor = isDemoActive
+        ? const Color(0xFFB45309)
+        : (isEmptyTrial ? AppColors.indigo : AppColors.teal);
+    final Color bgColor = isDemoActive
+        ? const Color(0xFFFFFBEB)
+        : (isEmptyTrial ? const Color(0xFFEEF2FF) : const Color(0xFFF0FDFA));
+    final Color borderColor = isDemoActive
+        ? const Color(0xFFFCD34D)
+        : (isEmptyTrial ? const Color(0xFFC7D2FE) : const Color(0xFF99F6E4));
+
+    final String titleText = isDemoActive
+        ? 'Modo Exploración (Datos de Ejemplo Activos)'
+        : (isEmptyTrial
+            ? 'Modo Exploración con Datos de Ejemplo'
+            : 'Período de Prueba Activo (con datos operativos previos)');
+
+    final String bodyText;
+    if (isDemoActive) {
+      bodyText =
+          'Cuando termines de evaluar el sistema podés limpiar los datos ficticios y empezar con tu negocio real en limpio (conservando tu licencia, usuarios e impresoras).';
+    } else if (isEmptyTrial) {
+      bodyText =
+          'Tu licencia en prueba está limpia. Podés poblar el sistema en segundos con ejemplos reales de tu rubro o abrir el asistente para elegir cómo empezar.';
+    } else if (hasFiscalBlock) {
+      bodyText =
+          'Esta instalación registra comprobantes electrónicos emitidos ante ARCA, por lo que opera directamente como negocio real sin carga de datos ficticios.';
+    } else {
+      final summaryParts = <String>[
+        if (productsCount > 0) '$productsCount producto(s)',
+        if (salesCount > 0) '$salesCount venta(s)',
+        if (customersCount > 0) '$customersCount cliente(s)',
+        if (suppliersCount > 0) '$suppliersCount proveedor(es)',
+      ];
+      final detail = summaryParts.isNotEmpty
+          ? ' (${summaryParts.join(', ')})'
+          : '';
+      bodyText =
+          'Esta PC conserva datos operativos previos$detail, por eso no se cargaron datos de ejemplo automáticamente. Si querés evaluar desde cero, podés preparar una base limpia (con respaldo automático).';
+    }
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
         Card(
+          key: Key('demo_env_card_$keyScope'),
           elevation: 0,
           color: bgColor,
           shape: RoundedRectangleBorder(
@@ -4999,60 +5112,69 @@ class _SettingsScreenState extends State<SettingsScreen> {
           ),
           child: Padding(
             padding: const EdgeInsets.all(16),
-            child: Row(
-              crossAxisAlignment: CrossAxisAlignment.center,
+            child: Wrap(
+              spacing: 14,
+              runSpacing: 12,
+              crossAxisAlignment: WrapCrossAlignment.center,
+              alignment: WrapAlignment.spaceBetween,
               children: [
-                Container(
-                  padding: const EdgeInsets.all(10),
-                  decoration: BoxDecoration(
-                    color: accentColor.withValues(alpha: 0.14),
-                    borderRadius: BorderRadius.circular(10),
-                  ),
-                  child: Icon(
-                    isDemoActive
-                        ? Icons.cleaning_services_rounded
-                        : Icons.auto_awesome_rounded,
-                    color: accentColor,
-                    size: 24,
-                  ),
-                ),
-                const SizedBox(width: 14),
-                Expanded(
-                  child: Column(
+                ConstrainedBox(
+                  constraints: const BoxConstraints(maxWidth: 560),
+                  child: Row(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
-                      Text(
-                        isDemoActive
-                            ? 'Modo Exploración (Datos de Ejemplo Activos)'
-                            : 'Modo Exploración con Datos de Ejemplo',
-                        style: TextStyle(
-                          fontSize: 15,
-                          fontWeight: FontWeight.w800,
+                      Container(
+                        padding: const EdgeInsets.all(10),
+                        decoration: BoxDecoration(
+                          color: accentColor.withValues(alpha: 0.14),
+                          borderRadius: BorderRadius.circular(10),
+                        ),
+                        child: Icon(
+                          isDemoActive
+                              ? Icons.cleaning_services_rounded
+                              : (isEmptyTrial
+                                  ? Icons.auto_awesome_rounded
+                                  : Icons.restart_alt_rounded),
                           color: accentColor,
+                          size: 24,
                         ),
                       ),
-                      const SizedBox(height: 4),
-                      Text(
-                        isDemoActive
-                            ? 'Cuando termines de evaluar el sistema podés limpiar los datos ficticios y empezar con tu negocio real en limpio (conservando tu licencia, usuarios e impresoras).'
-                            : 'Tu licencia de prueba todavía no tiene productos ni ventas cargadas. Podés poblar el sistema en segundos con ejemplos reales de tu rubro para explorar reportes, stock y caja.',
-                        style: const TextStyle(
-                          fontSize: 12.5,
-                          height: 1.4,
-                          color: AppColors.textPrimary,
+                      const SizedBox(width: 14),
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(
+                              titleText,
+                              style: TextStyle(
+                                fontSize: 15,
+                                fontWeight: FontWeight.w800,
+                                color: accentColor,
+                              ),
+                            ),
+                            const SizedBox(height: 4),
+                            Text(
+                              bodyText,
+                              style: const TextStyle(
+                                fontSize: 12.5,
+                                height: 1.4,
+                                color: AppColors.textPrimary,
+                              ),
+                            ),
+                          ],
                         ),
                       ),
                     ],
                   ),
                 ),
-                const SizedBox(width: 14),
                 if (isDemoActive)
                   ElevatedButton.icon(
-                    key: const Key('settings_demo_reset_btn'),
+                    key: Key('${keyScope}_demo_reset_btn'),
                     onPressed: provider.safeIsDemoActionBusy
                         ? null
                         : () => DemoResetConfirmDialog.show(context),
-                    icon: const Icon(Icons.cleaning_services_rounded, size: 17),
+                    icon:
+                        const Icon(Icons.cleaning_services_rounded, size: 17),
                     label: const Text('Limpiar datos de ejemplo'),
                     style: ElevatedButton.styleFrom(
                       backgroundColor: const Color(0xFFD97706),
@@ -5063,31 +5185,78 @@ class _SettingsScreenState extends State<SettingsScreen> {
                       ),
                     ),
                   )
-                else
+                else if (isEmptyTrial)
+                  Wrap(
+                    spacing: 8,
+                    runSpacing: 8,
+                    children: [
+                      OutlinedButton.icon(
+                        key: Key('${keyScope}_demo_onboarding_btn'),
+                        onPressed: provider.safeIsDemoActionBusy
+                            ? null
+                            : () => DemoOnboardingDialog.show(
+                                  context,
+                                  verticalProfile: provider.safeVerticalProfile,
+                                  trialDays: provider
+                                      .settings?.remainingLicenseDays,
+                                ),
+                        icon: const Icon(Icons.rocket_launch_outlined, size: 16),
+                        label: const Text('Ver opciones de inicio'),
+                      ),
+                      ElevatedButton.icon(
+                        key: Key('${keyScope}_demo_seed_btn'),
+                        onPressed: provider.safeIsDemoActionBusy
+                            ? null
+                            : () => DemoEnvironmentCoordinator.seedAndHydrate(
+                                  context,
+                                ),
+                        icon: provider.safeIsDemoActionBusy
+                            ? const SizedBox(
+                                width: 16,
+                                height: 16,
+                                child: CircularProgressIndicator(
+                                  strokeWidth: 2,
+                                  color: Colors.white,
+                                ),
+                              )
+                            : const Icon(Icons.auto_awesome_rounded, size: 17),
+                        label: Text(
+                          provider.safeIsDemoActionBusy
+                              ? 'Cargando...'
+                              : 'Cargar datos de ejemplo',
+                        ),
+                        style: ElevatedButton.styleFrom(
+                          backgroundColor: AppColors.indigo,
+                          foregroundColor: Colors.white,
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 16,
+                            vertical: 12,
+                          ),
+                        ),
+                      ),
+                    ],
+                  )
+                else if (!hasFiscalBlock)
                   ElevatedButton.icon(
-                    key: const Key('settings_demo_seed_btn'),
+                    key: Key('${keyScope}_prepare_clean_trial_btn'),
                     onPressed: provider.safeIsDemoActionBusy
                         ? null
-                        : () => DemoEnvironmentCoordinator.seedAndHydrate(
-                              context,
-                            ),
-                    icon: provider.safeIsDemoActionBusy
-                        ? const SizedBox(
-                            width: 16,
-                            height: 16,
-                            child: CircularProgressIndicator(
-                              strokeWidth: 2,
-                              color: Colors.white,
-                            ),
-                          )
-                        : const Icon(Icons.auto_awesome_rounded, size: 17),
-                    label: Text(
-                      provider.safeIsDemoActionBusy
-                          ? 'Cargando...'
-                          : 'Cargar datos de ejemplo',
-                    ),
+                        : () async {
+                            final cleaned =
+                                await DemoPrepareCleanTrialDialog.show(context);
+                            if (cleaned == true && mounted) {
+                              await DemoOnboardingDialog.show(
+                                context,
+                                verticalProfile: provider.safeVerticalProfile,
+                                trialDays:
+                                    provider.settings?.remainingLicenseDays,
+                              );
+                            }
+                          },
+                    icon: const Icon(Icons.restart_alt_rounded, size: 17),
+                    label: const Text('Preparar base limpia para prueba'),
                     style: ElevatedButton.styleFrom(
-                      backgroundColor: AppColors.indigo,
+                      backgroundColor: AppColors.teal,
                       foregroundColor: Colors.white,
                       padding: const EdgeInsets.symmetric(
                         horizontal: 16,
@@ -5099,9 +5268,11 @@ class _SettingsScreenState extends State<SettingsScreen> {
             ),
           ),
         ),
-        const SizedBox(height: 24),
-        const Divider(),
-        const SizedBox(height: 24),
+        if (showTrailingDivider) ...[
+          const SizedBox(height: 24),
+          const Divider(),
+          const SizedBox(height: 24),
+        ],
       ],
     );
   }
@@ -6458,6 +6629,12 @@ class _SettingsScreenState extends State<SettingsScreen> {
             manageUrl: manageUrl,
             allowOtaUpdates: settings?.licenseAllowOtaUpdates ?? !isLifetime,
             otaUnlockedUntil: settings?.licenseOtaUnlockedUntil,
+          ),
+          const SizedBox(height: 20),
+          _buildDemoEnvironmentSection(
+            provider,
+            showTrailingDivider: false,
+            keyScope: 'subscription',
           ),
           const SizedBox(height: 28),
           _buildSectionTitle('Rubro Comercial Licenciado'),

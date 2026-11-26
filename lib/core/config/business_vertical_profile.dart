@@ -42,6 +42,7 @@ class BusinessVerticalProfile {
   final String primaryType;
   final List<String> secondaryTypes;
   final bool isRubroScoped;
+  final bool isPremiumPlan;
 
   // Etiquetas de pestañas y campos en Ficha Producto
   final String productTabLabel;
@@ -95,6 +96,7 @@ class BusinessVerticalProfile {
     required this.primaryType,
     this.secondaryTypes = const [],
     this.isRubroScoped = false,
+    this.isPremiumPlan = false,
     required this.productTabLabel,
     required this.serviceTabLabel,
     required this.comboTabLabel,
@@ -271,13 +273,24 @@ class BusinessVerticalProfile {
     }
   }
 
+  List<String> get licensedVerticalCodes => [
+        primaryType,
+        ...secondaryTypes.where((t) => t != primaryType),
+      ];
+
   /// Determina si un [Rubro] de categoría puede cambiar el perfil operativo activo.
-  /// En Plan Básico (`hasMultiRubro == false`), solo permite cambiar a verticales
-  /// explícitamente incluidos en la licencia (`primaryType` o `secondaryTypes`),
-  /// impidiendo que productos demo/legados filtren herramientas de otros rubros.
-  bool canScopeToRubro(Rubro? rubro, {required bool hasMultiRubro}) {
+  /// - En Plan Premium (`isPremiumPlan && hasMultiRubro`), permite cualquiera de los 6 verticales.
+  /// - En Plan Básico (individual o Polirrubro Básico Mixto), solo permite cambiar a verticales
+  ///   explícitamente contratados en la licencia (`primaryType` o `secondaryTypes`),
+  ///   impidiendo destrabar fichas/unidades de rubros no incluidos en la suscripción.
+  bool canScopeToRubro(
+    Rubro? rubro, {
+    required bool hasMultiRubro,
+    bool? isPremiumOverride,
+  }) {
     if (rubro == null) return false;
-    if (hasMultiRubro) return true;
+    final effectivePremium = isPremiumOverride ?? isPremiumPlan;
+    if (hasMultiRubro && effectivePremium) return true;
     final explicit = rubro.verticalType?.trim().toLowerCase();
     final resolved = (explicit != null && allVerticalCodes.contains(explicit))
         ? explicit
@@ -286,12 +299,17 @@ class BusinessVerticalProfile {
     return resolved == primaryType || secondaryTypes.contains(resolved);
   }
 
-  /// Resuelve el perfil efectivo de un ítem/categoría respetando `multi_rubro` y el rubro licenciado.
+  /// Resuelve el perfil efectivo de un ítem/categoría respetando el plan activo y los verticales contratados.
   BusinessVerticalProfile resolveItemProfile(
     Rubro? rubro, {
     required bool hasMultiRubro,
+    bool? isPremiumOverride,
   }) {
-    if (!canScopeToRubro(rubro, hasMultiRubro: hasMultiRubro)) {
+    if (!canScopeToRubro(
+      rubro,
+      hasMultiRubro: hasMultiRubro,
+      isPremiumOverride: isPremiumOverride,
+    )) {
       return this;
     }
     return forCategoryRubro(rubro);
@@ -346,6 +364,7 @@ class BusinessVerticalProfile {
     return fromType(
       settings.businessType,
       secondaryTypes: settings.secondaryBusinessTypes,
+      isPremiumPlan: settings.isPremiumPlan,
     );
   }
 
@@ -353,6 +372,7 @@ class BusinessVerticalProfile {
     String? rawType, {
     List<String> secondaryTypes = const [],
     bool isRubroScoped = false,
+    bool isPremiumPlan = false,
   }) {
     final normalizedPrimary = normalizeCode(rawType);
     final normalizedSecondary = secondaryTypes
@@ -367,6 +387,7 @@ class BusinessVerticalProfile {
           primaryType: hardwareStore,
           secondaryTypes: normalizedSecondary,
           isRubroScoped: isRubroScoped,
+          isPremiumPlan: isPremiumPlan,
           productTabLabel: 'Artículo / Material',
           serviceTabLabel: 'Servicio / Flete',
           comboTabLabel: 'Kit / Fracción',
@@ -434,6 +455,7 @@ class BusinessVerticalProfile {
           primaryType: butcher,
           secondaryTypes: normalizedSecondary,
           isRubroScoped: isRubroScoped,
+          isPremiumPlan: isPremiumPlan,
           productTabLabel: 'Corte / Producto',
           serviceTabLabel: 'Envío / Servicio',
           comboTabLabel: 'Promo / Bolsón',
@@ -477,6 +499,7 @@ class BusinessVerticalProfile {
           primaryType: apparel,
           secondaryTypes: normalizedSecondary,
           isRubroScoped: isRubroScoped,
+          isPremiumPlan: isPremiumPlan,
           productTabLabel: 'Prenda / Calzado',
           serviceTabLabel: 'Arreglo / Envío',
           comboTabLabel: 'Conjunto / Pack',
@@ -520,6 +543,7 @@ class BusinessVerticalProfile {
           primaryType: tech,
           secondaryTypes: normalizedSecondary,
           isRubroScoped: isRubroScoped,
+          isPremiumPlan: isPremiumPlan,
           productTabLabel: 'Producto / Equipo',
           serviceTabLabel: 'Servicio Técnico',
           comboTabLabel: 'Combo / Kit',
@@ -563,6 +587,7 @@ class BusinessVerticalProfile {
           primaryType: general,
           secondaryTypes: normalizedSecondary,
           isRubroScoped: isRubroScoped,
+          isPremiumPlan: isPremiumPlan,
           productTabLabel: 'Producto / Artículo',
           serviceTabLabel: 'Servicio / Envío',
           comboTabLabel: 'Combo / Promo',
@@ -607,6 +632,7 @@ class BusinessVerticalProfile {
           primaryType: retail,
           secondaryTypes: normalizedSecondary,
           isRubroScoped: isRubroScoped,
+          isPremiumPlan: isPremiumPlan,
           productTabLabel: 'Producto Físico',
           serviceTabLabel: 'Servicio / Honorario',
           comboTabLabel: 'Combo / Fracción',
@@ -659,6 +685,7 @@ class BusinessVerticalProfile {
         explicit,
         secondaryTypes: const [],
         isRubroScoped: true,
+        isPremiumPlan: isPremiumPlan,
       );
     }
 
@@ -668,6 +695,7 @@ class BusinessVerticalProfile {
         inferred,
         secondaryTypes: const [],
         isRubroScoped: true,
+        isPremiumPlan: isPremiumPlan,
       );
     }
     return this;

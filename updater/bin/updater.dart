@@ -213,9 +213,15 @@ void main(List<String> args) async {
               log: log,
             );
 
-            final commands = [
+            final publicStoragePath = p.join(targetDir, 'public', 'storage');
+            final hasStorageLink =
+                FileSystemEntity.typeSync(publicStoragePath, followLinks: false) !=
+                    FileSystemEntityType.notFound;
+
+            final commands = <List<String>>[
               [phpExe, artisanPath, 'optimize:clear'],
               [phpExe, artisanPath, 'migrate', '--force'],
+              if (!hasStorageLink) [phpExe, artisanPath, 'storage:link'],
               [phpExe, artisanPath, 'optimize'],
             ];
 
@@ -271,6 +277,19 @@ void main(List<String> args) async {
               newManifestBytes: stats.newManifestBytes,
               log: log,
             );
+
+            // Si el cliente saltó desde v1.8.5 (donde la Fase 1 de frontend corrió con el updater viejo),
+            // asegurar en Fase 2 que el acceso directo del Escritorio se actualice a Caja4U.
+            try {
+              final frontendInstallDir = File(Platform.resolvedExecutable).parent;
+              final markerInFrontend =
+                  File(p.join(frontendInstallDir.path, '.branding_caja4u_migrated'));
+              if (File(p.join(frontendInstallDir.path, 'Sistema_POS.exe'))
+                      .existsSync() &&
+                  !markerInFrontend.existsSync()) {
+                _migrateBrandingAndPrefs(frontendInstallDir.path, log);
+              }
+            } catch (_) {}
           } else {
             log.err(
                 'Se omitió la actualización de public/version.txt y la poda de obsoletos debido a errores previos (permite reintentar OTA).');

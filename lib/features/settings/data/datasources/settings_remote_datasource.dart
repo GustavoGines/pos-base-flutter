@@ -47,6 +47,10 @@ abstract class SettingsRemoteDataSource {
     required String adminPin,
     required String confirmationText,
   });
+  Future<Map<String, dynamic>> prepareCleanTrialEnvironment({
+    required String adminPin,
+    required String confirmationText,
+  });
 }
 
 class SettingsRemoteDataSourceImpl implements SettingsRemoteDataSource {
@@ -904,5 +908,20 @@ class SettingsRemoteDataSourceImpl implements SettingsRemoteDataSource {
           'confirmation_text': confirmationText,
         },
         fallbackError: 'No se pudieron limpiar los datos de ejemplo',
+      );
+
+  @override
+  Future<Map<String, dynamic>> prepareCleanTrialEnvironment({
+    required String adminPin,
+    required String confirmationText,
+  }) =>
+      _callDemoEndpoint(
+        '/system/demo/prepare-clean-trial',
+        isPost: true,
+        body: {
+          'admin_pin': adminPin,
+          'confirmation_text': confirmationText,
+        },
+        fallbackError: 'No se pudo reiniciar la base del período de prueba',
       );
 }

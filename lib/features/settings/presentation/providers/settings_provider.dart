@@ -875,6 +875,33 @@ class SettingsProvider with ChangeNotifier {
       notifyListeners();
     }
   }
+
+  Future<Map<String, dynamic>> prepareCleanTrialEnvironment({
+    required String adminPin,
+    required String confirmationText,
+  }) async {
+    _isDemoActionBusy = true;
+    notifyListeners();
+    try {
+      final res =
+          await getSettingsUseCase.repository.prepareCleanTrialEnvironment(
+        adminPin: adminPin,
+        confirmationText: confirmationText,
+      );
+      if (res['success'] == true) {
+        if (res['status'] is Map<String, dynamic>) {
+          _demoStatus = Map<String, dynamic>.from(
+            res['status'] as Map<String, dynamic>,
+          );
+        }
+        await loadSettings(isSilent: true);
+      }
+      return res;
+    } finally {
+      _isDemoActionBusy = false;
+      notifyListeners();
+    }
+  }
 }
 
 extension SettingsProviderHardwareCalcX on SettingsProvider {

@@ -42,5 +42,9 @@ abstract class SettingsRepository {
     required String adminPin,
     required String confirmationText,
   });
+  Future<Map<String, dynamic>> prepareCleanTrialEnvironment({
+    required String adminPin,
+    required String confirmationText,
+  });
   void updateBaseUrl(String newUrl);
 }

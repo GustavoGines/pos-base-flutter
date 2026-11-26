@@ -37,7 +37,7 @@ class _UpgradeNewsDialogState extends State<UpgradeNewsDialog> {
     final explicit = widget.currentAppVersion.trim();
     if (explicit.isNotEmpty) return explicit;
     final fromResult = widget.checkResult.currentFrontendVersion.trim();
-    return fromResult.isNotEmpty ? fromResult : '2.2.0';
+    return fromResult.isNotEmpty ? fromResult : '2.2.1';
   }
 
   String get _changelog {

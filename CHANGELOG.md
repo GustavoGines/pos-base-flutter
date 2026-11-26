@@ -2,6 +2,15 @@
 Todos los cambios notables de la aplicación de caja (Flutter/Windows/Android) están documentados aquí.
 
 
+## [2.2.1] - 2026-11-26
+### Bienvenido a Caja4U v2.2.1 — Evolución Integral desde v1.8.5
+- **Nueva Identidad Caja4U • by Dev4U y Mostrador Ágil:** Renovación visual completa de escritorio e íconos, alta rápida de clientes sin DNI obligatorio con búsqueda por teléfono, menú contextual en catálogo, edición veloz de precios e importación Excel mediante arrastrar y soltar.
+- **Facturación Electrónica ARCA / AFIP y Contabilidad IVA:** Emisión directa de Facturas y Notas de Crédito A, B y C con código QR oficial en tickets térmicos 58mm/80mm y A4, asistente paso a paso para certificados digitales, percepciones IIBB, Libro IVA Ventas/Compras y posición mensual.
+- **Finanzas, Proveedores y Balance Mensual Exacto:** Gestión integral de Proveedores, Facturas de Compra, Cheques de Terceros, Gastos Operativos y nuevo Balance Mensual con cálculo desglosado de Egresos Totales (`Mercadería + Gastos`) y Resultado Neto según plan activo.
+- **Lotes, Vencimientos, Producción Propia y Polirrubros:** Control de vencimientos FEFO/FIFO con alertas predictivas en campanita, Planilla Matutina de Producción Propia y perfiles operativos adaptados a 6 rubros comerciales con aislamiento inteligente en planes mixtos.
+- **Mercado Pago QR / Point, E-Commerce y Modo Exploración:** Cobros instantáneos con QR dinámico y Posnet Point, sincronización con Mercado Libre, Tiendanube y WooCommerce, Modo Exploración con datos de ejemplo directamente accesible desde Suscripción, toggle limpio de Modo Técnico y actualizador OTA diferencial ultrarrápido.
+- **Papelera de Reciclaje Empresarial y Acciones en Lote:** Nueva interfaz responsiva con las 14 categorías del sistema y contadores en vivo, buscador instantáneo, filtros por antigüedad, paginación completa, selección múltiple (`Seleccionar página` y `Seleccionar categoría`), restauración o destrucción masiva protegida por PIN de Administrador con resumen detallado de elementos omitidos, insignia visual `"Protegido por historial"` y sincronización automática de catálogos y reportes al restaurar.
+
 ## [2.2.0] - 2026-11-25
 ### Clientes Ágiles sin DNI Obligatorio y Búsqueda Inteligente
 - Alta y edición rápida de clientes Consumidor Final y Cuentas Corrientes con DNI / Documento 100% opcional y búsqueda instantánea por número de teléfono.

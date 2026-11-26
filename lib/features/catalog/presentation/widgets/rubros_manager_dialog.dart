@@ -3,21 +3,50 @@ import 'package:provider/provider.dart';
 import 'package:frontend_desktop/core/config/business_vertical_profile.dart';
 import 'package:frontend_desktop/core/presentation/widgets/app_modal_shell.dart';
 import 'package:frontend_desktop/core/theme/app_theme.dart';
+import 'package:frontend_desktop/features/settings/presentation/providers/settings_provider.dart';
 import '../providers/catalog_provider.dart';
 import '../../domain/entities/rubro.dart';
 import 'package:frontend_desktop/core/utils/snack_bar_service.dart';
 
+List<String> _resolveAllowedRubroVerticalCodes(
+  BuildContext context, {
+  String? currentValue,
+}) {
+  SettingsProvider? sp;
+  try {
+    sp = context.watch<SettingsProvider?>();
+  } catch (_) {
+    sp = null;
+  }
+  final settings = sp?.settings;
+  List<String> codes;
+  if (settings != null && !settings.isPremiumPlan) {
+    codes = List<String>.from(settings.verticalProfile.licensedVerticalCodes);
+  } else {
+    codes = List<String>.from(BusinessVerticalProfile.allVerticalCodes);
+  }
+  if (currentValue != null &&
+      BusinessVerticalProfile.allVerticalCodes.contains(currentValue) &&
+      !codes.contains(currentValue)) {
+    codes.add(currentValue);
+  }
+  return codes;
+}
+
 Widget _buildRubroVerticalDropdown({
+  required BuildContext context,
   required String? value,
   required ValueChanged<String?>? onChanged,
   bool isDense = false,
   String labelText = 'Comportamiento del rubro (opcional)',
 }) {
+  final allowedCodes = _resolveAllowedRubroVerticalCodes(
+    context,
+    currentValue: value,
+  );
   return DropdownButtonFormField<String?>(
-    key: ValueKey('rubro_vertical_${labelText}_${value ?? 'auto'}'),
-    initialValue: BusinessVerticalProfile.allVerticalCodes.contains(value)
-        ? value
-        : null,
+    key: ValueKey('rubro_vertical_${labelText}_${value ?? 'auto'}_${allowedCodes.join('_')}'),
+    initialValue: allowedCodes.contains(value) ? value : null,
     isExpanded: true,
     decoration: InputDecoration(
       labelText: labelText,
@@ -40,7 +69,7 @@ Widget _buildRubroVerticalDropdown({
           overflow: TextOverflow.ellipsis,
         ),
       ),
-      ...BusinessVerticalProfile.allVerticalCodes.map(
+      ...allowedCodes.map(
         (code) => DropdownMenuItem<String?>(
           value: code,
           child: Text(
@@ -179,6 +208,7 @@ class _QuickCreateRubroDialogState extends State<_QuickCreateRubroDialog> {
           ),
           const SizedBox(height: 12),
           _buildRubroVerticalDropdown(
+            context: context,
             value: _selectedVerticalType,
             onChanged: _saving
                 ? null
@@ -376,6 +406,7 @@ class _RubrosManagerDialogState extends State<RubrosManagerDialog> {
                       ),
                       const SizedBox(height: 8),
                       _buildRubroVerticalDropdown(
+                        context: context,
                         value: _selectedVerticalType,
                         onChanged: _adding
                             ? null
@@ -452,6 +483,7 @@ class _RubrosManagerDialogState extends State<RubrosManagerDialog> {
                     ),
                     const SizedBox(height: 8),
                     _buildRubroVerticalDropdown(
+                      context: context,
                       value: _selectedVerticalType,
                       onChanged: _adding
                           ? null
@@ -558,6 +590,7 @@ class _RubrosManagerDialogState extends State<RubrosManagerDialog> {
                 ),
                 const SizedBox(height: 4),
                 _buildRubroVerticalDropdown(
+                  context: context,
                   value: _editVerticalType,
                   isDense: true,
                   labelText: 'Comportamiento del rubro',

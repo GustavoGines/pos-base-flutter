@@ -98,6 +98,13 @@ class SalesHistoryProvider with ChangeNotifier {
 
   SalesHistoryProvider({required this.dataSource});
 
+  void clearCachedData() {
+    _sales = [];
+    _currentShiftId = null;
+    _errorMessage = null;
+    notifyListeners();
+  }
+
   Future<void> loadSales({String? period, int? shiftId}) async {
     if (period != null) {
       _currentPeriod = period;

@@ -205,6 +205,12 @@ class BusinessSettings extends Equatable {
   BusinessVerticalProfile get verticalProfile =>
       BusinessVerticalProfile.fromSettings(this);
 
+  /// Indica si la licencia activa corresponde a un Plan Premium / PRO.
+  bool get isPremiumPlan {
+    final plan = (licensePlanType ?? '').trim().toLowerCase();
+    return plan == 'pro' || plan == 'premium';
+  }
+
   /// Verifica que la licencia esté activa y en un plan válido (Básico, PRO/Premium o Lifetime),
   /// excluyendo estados vacíos sin hidratar, suspendidos, expirados o bloqueados.
   bool get hasValidCalculatorLicense {

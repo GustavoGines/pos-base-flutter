@@ -157,7 +157,10 @@ class _SupplierQuickGridDialogState extends State<SupplierQuickGridDialog> {
     }
     final cat = categories.where((c) => c.id == effectiveCategoryId).firstOrNull;
     final rubro = _resolveCategoryRubro(cat);
-    return baseProfile.forCategoryRubro(rubro);
+    return baseProfile.resolveItemProfile(
+      rubro,
+      hasMultiRubro: settingsProv?.features.multiRubro ?? false,
+    );
   }
 
   _QuickGridRowModel _createEmptyRow([BusinessVerticalProfile? profile]) {

@@ -63,9 +63,21 @@ class _FakeSettingsRepository extends Fake implements SettingsRepository {
     },
   };
 
+  Map<String, dynamic> prepareCleanTrialResponse = {
+    'success': true,
+    'message': 'Entorno de prueba reiniciado con respaldo automático.',
+    'status': {
+      'demo_mode_active': false,
+      'is_trial': true,
+      'is_fresh_empty_store': true,
+      'demo_onboarding_dismissed': false,
+    },
+  };
+
   int seedCalls = 0;
   int dismissCalls = 0;
   int resetCalls = 0;
+  int prepareCleanTrialCalls = 0;
   String? lastPin;
   String? lastConfirm;
 
@@ -117,6 +129,24 @@ class _FakeSettingsRepository extends Fake implements SettingsRepository {
       );
     }
     return resetResponse;
+  }
+
+  @override
+  Future<Map<String, dynamic>> prepareCleanTrialEnvironment({
+    required String adminPin,
+    required String confirmationText,
+  }) async {
+    prepareCleanTrialCalls++;
+    lastPin = adminPin;
+    lastConfirm = confirmationText;
+    if (prepareCleanTrialResponse['success'] == true) {
+      currentSettings = currentSettings.copyWith(
+        demoModeActive: false,
+        demoOnboardingDismissed: false,
+        isFreshEmptyStore: true,
+      );
+    }
+    return prepareCleanTrialResponse;
   }
 
   @override
@@ -321,5 +351,98 @@ void main() {
       find.text('El PIN de administrador ingresado es incorrecto.'),
       findsOneWidget,
     );
+  });
+
+  testWidgets(
+      'DemoOnboardingDialog displays dynamic 30 días calendar count when licenseExpiresAt is 30 days ahead',
+      (tester) async {
+    tester.view.physicalSize = const Size(1024, 768);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+
+    final repo = _FakeSettingsRepository();
+    repo.currentSettings = repo.currentSettings.copyWith(
+      licenseExpiresAt: DateTime.now().add(const Duration(days: 30, hours: 2)),
+    );
+    final provider = _buildProvider(repo);
+    await provider.loadSettings();
+
+    final profile = BusinessVerticalProfile.fromType(
+      BusinessVerticalProfile.hardwareStore,
+    );
+
+    await tester.pumpWidget(
+      ChangeNotifierProvider<SettingsProvider>.value(
+        value: provider,
+        child: MaterialApp(
+          home: Scaffold(
+            body: DemoOnboardingDialog(verticalProfile: profile),
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    expect(find.textContaining('30 días'), findsOneWidget);
+    expect(find.textContaining('15 días'), findsNothing);
+    LicenseHeartbeatService().stop();
+  });
+
+  testWidgets(
+      'DemoPrepareCleanTrialDialog displays real counts and requires REINICIAR PRUEBA + PIN',
+      (tester) async {
+    tester.view.physicalSize = const Size(1024, 768);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+
+    final repo = _FakeSettingsRepository();
+    final provider = _buildProvider(repo);
+
+    await tester.pumpWidget(
+      ChangeNotifierProvider<SettingsProvider>.value(
+        value: provider,
+        child: const MaterialApp(
+          home: Scaffold(
+            body: DemoPrepareCleanTrialDialog(),
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    // Real counts summary shown
+    expect(find.textContaining('Productos activos (10)'), findsOneWidget);
+    expect(find.textContaining('Ventas, turnos y movimientos (18)'), findsOneWidget);
+
+    final submitBtn = find.byKey(const Key('prepare_clean_trial_submit_btn'));
+    expect(tester.widget<ElevatedButton>(submitBtn).onPressed, isNull);
+
+    // Entering LIMPIAR must NOT enable submit button
+    await tester.enterText(
+      find.byKey(const Key('prepare_clean_trial_confirm_field')),
+      'LIMPIAR',
+    );
+    await tester.enterText(
+      find.byKey(const Key('prepare_clean_trial_pin_field')),
+      '1234',
+    );
+    await tester.pump();
+    expect(tester.widget<ElevatedButton>(submitBtn).onPressed, isNull);
+
+    // Entering REINICIAR PRUEBA enables submit button
+    await tester.enterText(
+      find.byKey(const Key('prepare_clean_trial_confirm_field')),
+      'REINICIAR PRUEBA',
+    );
+    await tester.pump();
+    expect(tester.widget<ElevatedButton>(submitBtn).onPressed, isNotNull);
+
+    await tester.tap(submitBtn);
+    await tester.pumpAndSettle();
+
+    expect(repo.prepareCleanTrialCalls, 1);
+    expect(repo.lastPin, '1234');
+    expect(repo.lastConfirm, 'REINICIAR PRUEBA');
+    LicenseHeartbeatService().stop();
   });
 }

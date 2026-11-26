@@ -696,7 +696,7 @@ class _AppBootstrapState extends State<AppBootstrap> {
 
       // 🔁 RESCUE TRIGGER OTA 🔁
       if (AppConfig.isMobile) {
-        const currentAppVersion = '2.2.0';
+        const currentAppVersion = '2.2.1';
         const rescueSecret = 'pos-rescue-2026-GGLabs';
         final lastVersion = prefs.getString('app_version') ?? '1.0.0';
         if (lastVersion != currentAppVersion) {
@@ -2183,6 +2183,7 @@ class _HomeDemoOnboardingGateState extends State<_HomeDemoOnboardingGate> {
       DemoOnboardingDialog.show(
         targetCtx,
         verticalProfile: settingsProv.safeVerticalProfile,
+        trialDays: settings.remainingLicenseDays,
       );
     });
   }

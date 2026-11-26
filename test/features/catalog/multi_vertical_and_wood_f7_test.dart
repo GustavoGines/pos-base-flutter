@@ -488,6 +488,66 @@ void main() {
       expect(carneProfile.defaultUnitType, 'kg');
       expect(carneProfile.defaultSoldByWeight, isTrue);
     });
+
+    test(
+        'Plan Básico Mixto acota canScopeToRubro y resolveItemProfile a los rubros contratados mientras Premium habilita los 6',
+        () {
+      final basicMixed = BusinessVerticalProfile.fromType(
+        'retail',
+        secondaryTypes: const ['hardware_store'],
+        isPremiumPlan: false,
+      );
+      final hwRubro = Rubro(
+        id: 1,
+        name: 'Bulonería',
+        verticalType: 'hardware_store',
+      );
+      final butcherRubro = Rubro(
+        id: 2,
+        name: 'Carnicería',
+        verticalType: 'butcher',
+      );
+
+      expect(
+        basicMixed.canScopeToRubro(hwRubro, hasMultiRubro: true),
+        isTrue,
+      );
+      expect(
+        basicMixed.canScopeToRubro(butcherRubro, hasMultiRubro: true),
+        isFalse,
+      );
+
+      final resolvedHw = basicMixed.resolveItemProfile(
+        hwRubro,
+        hasMultiRubro: true,
+      );
+      expect(resolvedHw.primaryType, BusinessVerticalProfile.hardwareStore);
+
+      // En Básico Mixto, un rubro ajeno no activa herramientas no contratadas
+      final resolvedButcherBasic = basicMixed.resolveItemProfile(
+        butcherRubro,
+        hasMultiRubro: true,
+      );
+      expect(resolvedButcherBasic.primaryType, BusinessVerticalProfile.retail);
+
+      // En Plan Premium, cualquier rubro cambia dinámicamente de perfil
+      final premiumProfile = BusinessVerticalProfile.fromType(
+        'retail',
+        isPremiumPlan: true,
+      );
+      expect(
+        premiumProfile.canScopeToRubro(butcherRubro, hasMultiRubro: true),
+        isTrue,
+      );
+      final resolvedButcherPremium = premiumProfile.resolveItemProfile(
+        butcherRubro,
+        hasMultiRubro: true,
+      );
+      expect(
+        resolvedButcherPremium.primaryType,
+        BusinessVerticalProfile.butcher,
+      );
+    });
   });
 
   group('F7 Panel y Asistente 📏 en Form y Grilla Rápida', () {

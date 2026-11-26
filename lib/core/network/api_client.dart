@@ -440,7 +440,23 @@ class ApiClient extends http.BaseClient {
                                path.contains('/auth/me') ||
                                path.contains('/auth/logout');
 
-        final alreadyHasPin = headers.containsKey('X-Admin-Pin') && headers['X-Admin-Pin']!.isNotEmpty;
+        bool hasBodyPin = false;
+        if (bodyBytes != null && bodyBytes.isNotEmpty) {
+          try {
+            final reqBodyStr = utf8.decode(bodyBytes, allowMalformed: true);
+            if (reqBodyStr.contains('"admin_pin"') || reqBodyStr.contains('"pin"')) {
+              final parsedReq = json.decode(reqBodyStr);
+              if (parsedReq is Map) {
+                final rawAdminPin = parsedReq['admin_pin']?.toString().trim() ?? '';
+                final rawPin = parsedReq['pin']?.toString().trim() ?? '';
+                hasBodyPin = rawAdminPin.isNotEmpty || rawPin.isNotEmpty;
+              }
+            }
+          } catch (_) {}
+        }
+
+        final alreadyHasPin = (headers.containsKey('X-Admin-Pin') && headers['X-Admin-Pin']!.isNotEmpty) ||
+            hasBodyPin;
         final shouldInspect403 = onLicenseBlocked != null ||
             (!isAuthEndpoint && !alreadyHasPin && onPermissionDenied != null && request is http.Request);
 

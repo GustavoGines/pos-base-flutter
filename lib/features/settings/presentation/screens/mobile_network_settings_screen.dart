@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:frontend_desktop/core/presentation/widgets/app_modal_shell.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -18,6 +19,7 @@ class _MobileNetworkSettingsScreenState extends State<MobileNetworkSettingsScree
   String _appVersion = '';
   String _currentChannel = 'stable';
   int _versionTaps = 0;
+  Timer? _versionTapResetTimer;
 
   @override
   void initState() {
@@ -48,15 +50,19 @@ class _MobileNetworkSettingsScreenState extends State<MobileNetworkSettingsScree
   }
 
   Future<void> _handleVersionTap() async {
+    _versionTapResetTimer?.cancel();
+    _versionTapResetTimer = Timer(const Duration(seconds: 3), () {
+      _versionTaps = 0;
+    });
     _versionTaps++;
     if (_versionTaps >= 7) {
+      _versionTapResetTimer?.cancel();
       _versionTaps = 0;
       final prefs = await SharedPreferences.getInstance();
       final newChannel = _currentChannel == 'stable' ? 'beta' : 'stable';
       await prefs.setString('update_channel', newChannel);
-      setState(() => _currentChannel = newChannel);
-
       if (!mounted) return;
+      setState(() => _currentChannel = newChannel);
       if (newChannel == 'beta') {
         ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('Modo Desarrollador: Canal Beta Activado 🚀'), backgroundColor: Colors.green));
       } else {
@@ -134,6 +140,7 @@ class _MobileNetworkSettingsScreenState extends State<MobileNetworkSettingsScree
 
   @override
   void dispose() {
+    _versionTapResetTimer?.cancel();
     _localCtrl.dispose();
     _remoteCtrl.dispose();
     super.dispose();

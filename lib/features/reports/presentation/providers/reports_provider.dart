@@ -187,6 +187,14 @@ class ReportsProvider extends ChangeNotifier {
   Map<String, dynamic> _balanceTotals = {};
   Map<String, dynamic> get balanceTotals => _balanceTotals;
 
+  bool? get balanceExpensesIncluded {
+    final raw = _balanceTotals['expenses_included'];
+    if (raw is bool) return raw;
+    if (raw == '1' || raw == 1 || raw == 'true') return true;
+    if (raw == '0' || raw == 0 || raw == 'false') return false;
+    return null;
+  }
+
   double get balanceTotalRevenue =>
       double.tryParse(_balanceTotals['total_revenue']?.toString() ?? '0') ?? 0;
   double get balanceTotalProfit =>
@@ -195,6 +203,19 @@ class ReportsProvider extends ChangeNotifier {
       double.tryParse(_balanceTotals['avg_margin_pct']?.toString() ?? '0') ?? 0;
   double get balanceTotalCost =>
       double.tryParse(_balanceTotals['total_cost']?.toString() ?? '0') ?? 0;
+  double get balanceGrossProfit =>
+      double.tryParse(_balanceTotals['gross_profit']?.toString() ?? '') ??
+      (balanceTotalRevenue - balanceTotalCost);
+  double get balanceTotalExpenses =>
+      double.tryParse(_balanceTotals['total_expenses']?.toString() ?? '0') ?? 0;
+  double get balanceTotalOutflows =>
+      double.tryParse(_balanceTotals['total_outflows']?.toString() ?? '') ??
+      (balanceTotalCost + balanceTotalExpenses);
+  double get balanceAvgGrossMargin =>
+      double.tryParse(
+        _balanceTotals['avg_gross_margin_pct']?.toString() ?? '',
+      ) ??
+      balanceAvgMargin;
 
   double get balanceMaxRevenue {
     if (_balanceMonths.isEmpty) return 1;
@@ -226,6 +247,23 @@ class ReportsProvider extends ChangeNotifier {
     _icCustomerId = id;
     notifyListeners();
     fetchInternalConsumption();
+  }
+
+  void clearCachedData() {
+    _reportData = [];
+    _brandReportData = [];
+    _rubroReportData = [];
+    _dailyEvolution = [];
+    _internalConsumptionData = [];
+    _balanceMonths = [];
+    _balanceTotals = {};
+    _vatPositionData = {};
+    _previousPeriodRevenue = 0;
+    _previousPeriodProfit = 0;
+    _error = null;
+    _rubroError = null;
+    _vatPositionError = null;
+    notifyListeners();
   }
 
   Future<void> fetchProfitByCategory({bool silent = false}) async {
@@ -324,6 +362,10 @@ class ReportsProvider extends ChangeNotifier {
       );
       _balanceMonths = result['months'] ?? [];
       _balanceTotals = Map<String, dynamic>.from(result['totals'] ?? {});
+      if (!_balanceTotals.containsKey('expenses_included') &&
+          result['expenses_included'] != null) {
+        _balanceTotals['expenses_included'] = result['expenses_included'];
+      }
     } catch (e) {
       _error = e.toString();
     } finally {
