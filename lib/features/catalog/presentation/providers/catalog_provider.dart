@@ -2206,6 +2206,52 @@ extension CatalogProviderRecentLookupX on CatalogProvider {
     return resolved;
   }
 
+  /// Indica de forma segura si el catálogo tiene páginas adicionales sin descargar (`>500` SKUs),
+  /// devolviendo `false` en mocks de test que no implementan `hasNextPage`.
+  bool get safeHasMoreCatalogPages {
+    try {
+      return hasNextPage;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  /// Reúne en `0 ms` todos los productos activos conocidos en RAM (`products`,
+  /// `pinnedExtraProducts`, `_categoryExtraProducts` y vistos recientemente),
+  /// tolerando mocks parciales que usan `implements CatalogProvider`.
+  List<Product> collectInMemoryActiveCandidates() {
+    final byId = <int, Product>{};
+    try {
+      for (final p in products) {
+        if (p.active && p.id > 0) byId[p.id] = p;
+      }
+    } catch (_) {}
+    try {
+      for (final p in pinnedExtraProducts) {
+        if (p.active && p.id > 0) byId.putIfAbsent(p.id, () => p);
+      }
+    } catch (_) {}
+    try {
+      for (final extras in _categoryExtraProducts.values) {
+        for (final p in extras) {
+          if (p.active && p.id > 0) byId.putIfAbsent(p.id, () => p);
+        }
+      }
+    } catch (_) {}
+    try {
+      for (final p in _recentlySeenProductsById.values) {
+        if (p.active && p.id > 0) byId.putIfAbsent(p.id, () => p);
+      }
+    } catch (_) {}
+    final fallbackMap = _fallbackSeenByInstance[this];
+    if (fallbackMap != null) {
+      for (final p in fallbackMap.values) {
+        if (p.active && p.id > 0) byId.putIfAbsent(p.id, () => p);
+      }
+    }
+    return byId.values.toList(growable: false);
+  }
+
   /// Devuelve solo los IDs de [ids] que aún no existen en memoria (activos o
   /// inactivos) ni fueron consultados previamente (`isPinnedHydrated`), evitando
   /// agendar re-hidrataciones repetidas para productos dados de baja.

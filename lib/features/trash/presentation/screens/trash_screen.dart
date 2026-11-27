@@ -92,14 +92,6 @@ class _TrashScreenState extends State<TrashScreen> {
 
     final tasks = <Future<void>>[];
 
-    if (touches(const ['categories', 'brands', 'rubros'])) {
-      if (catalogProv != null) {
-        tasks.add(catalogProv.loadMetadata(force: true).catchError((_) {}));
-        tasks.add(catalogProv.loadBrands().catchError((_) {}));
-        tasks.add(catalogProv.loadRubros().catchError((_) {}));
-      }
-    }
-
     if (touches(const [
       'products',
       'categories',
@@ -108,6 +100,9 @@ class _TrashScreenState extends State<TrashScreen> {
       'supplier_invoices',
     ])) {
       if (catalogProv != null) {
+        tasks.add(catalogProv.loadMetadata(force: true).catchError((_) {}));
+        tasks.add(catalogProv.loadBrands().catchError((_) {}));
+        tasks.add(catalogProv.loadRubros().catchError((_) {}));
         tasks.add(catalogProv.loadProducts().catchError((_) {}));
       }
       if (alertsProv != null) {
@@ -119,7 +114,7 @@ class _TrashScreenState extends State<TrashScreen> {
       tasks.add(customerProv.fetchCustomers().catchError((_) {}));
     }
 
-    if (touches(const ['suppliers', 'supplier_invoices']) &&
+    if (touches(const ['products', 'suppliers', 'supplier_invoices']) &&
         supplierProv != null) {
       tasks.add(supplierProv.fetchSuppliers().catchError((_) {}));
     }

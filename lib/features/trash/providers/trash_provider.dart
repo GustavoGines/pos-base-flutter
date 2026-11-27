@@ -662,8 +662,17 @@ class TrashProvider extends ChangeNotifier {
     try {
       final errData = json.decode(response.body);
       if (errData is Map) {
-        return (errData['message'] ?? errData['error'] ?? 'Error del servidor')
-            .toString();
+        final rawMsg =
+            (errData['message'] ?? errData['error'] ?? 'Error del servidor')
+                .toString();
+        if (response.statusCode == 404 &&
+            rawMsg.toLowerCase().contains('could not be found')) {
+          return 'Esta acción estará disponible apenas finalice la actualización del Servidor Principal a v2.2.1.';
+        }
+        return rawMsg;
+      }
+      if (response.statusCode == 404) {
+        return 'Esta acción estará disponible apenas finalice la actualización del Servidor Principal a v2.2.1.';
       }
       return 'Error ${response.statusCode}';
     } catch (_) {

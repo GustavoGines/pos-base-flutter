@@ -536,5 +536,270 @@ void main() {
       }
       settingsProv.dispose();
     });
+
+    testWidgets(
+        'OTA-01 & OTA-02: PC Principal recibe Integral, PC Secundaria LAN retiene backendUpdate y frontendUpdate (waitingForMainServerUpdate) hasta que actualice la Principal, y luego habilita solo Actualiz. App',
+        (tester) async {
+      final capturedBackendParams = <Map<String, String>>[];
+
+      MockClient buildOtaMockClient({
+        required String remoteBackendVersion,
+        required bool backendHasUpdate,
+        required bool frontendHasUpdate,
+        bool isCritical = false,
+      }) {
+        return MockClient((request) async {
+          if (request.url.path.endsWith('/version-check')) {
+            return http.Response(
+              jsonEncode({'version': remoteBackendVersion}),
+              200,
+            );
+          }
+          final component = request.url.queryParameters['component'];
+          if (component == 'backend') {
+            capturedBackendParams.add(
+              Map<String, String>.from(request.url.queryParameters),
+            );
+            return http.Response(
+              jsonEncode({
+                'success': true,
+                'update_available': backendHasUpdate,
+                'data': backendHasUpdate
+                    ? {
+                        'version': '2.2.1',
+                        'download_url':
+                            'https://r2.example.com/backend_2.2.1.zip',
+                        'changelog': 'Mejoras servidor v2.2.1',
+                        'is_critical': isCritical,
+                        'can_auto_update': true,
+                      }
+                    : null,
+              }),
+              200,
+            );
+          }
+          return http.Response(
+            jsonEncode({
+              'success': true,
+              'update_available': frontendHasUpdate,
+              'data': frontendHasUpdate
+                  ? {
+                      'version': '2.2.1',
+                      'download_url': 'https://r2.example.com/app_2.2.1.zip',
+                      'changelog': 'Mejoras app v2.2.1',
+                      'is_critical': isCritical,
+                      'can_auto_update': true,
+                    }
+                  : null,
+            }),
+            200,
+          );
+        });
+      }
+
+      await tester.pumpWidget(
+        const MaterialApp(
+          home: Scaffold(
+            body: Center(child: UpdateBadgeWidget()),
+          ),
+        ),
+      );
+
+      // 1) PC Principal (127.0.0.1): envía current_frontend_version en backend y habilita Actualización Integral
+      SharedPreferences.setMockInitialValues({
+        'pos_api': 'http://127.0.0.1/Sistema_POS/pos-backend/public/api',
+      });
+      final service = UpdateService();
+      service.configureForTesting(
+        httpClient: buildOtaMockClient(
+          remoteBackendVersion: '1.8.5',
+          backendHasUpdate: true,
+          frontendHasUpdate: true,
+        ),
+        frontendVersionProvider: () async => '2.2.0',
+        isLocalMachineChecker: (_) async => true,
+        forceAllowInDebug: true,
+      );
+
+      final primaryRes = await service.checkUpdate();
+      expect(primaryRes.isSecondaryLanTerminal, isFalse);
+      expect(primaryRes.waitingForMainServerUpdate, isFalse);
+      expect(primaryRes.frontendUpdate?.version, '2.2.1');
+      expect(primaryRes.backendUpdate?.version, '2.2.1');
+      expect(primaryRes.isFullSystemUpdate, isTrue);
+      expect(primaryRes.hasRemoteBackendPendingNotice, isFalse);
+      expect(capturedBackendParams.last['current_version'], '1.8.5');
+      expect(capturedBackendParams.last['current_frontend_version'], '2.2.0');
+
+      // 2) PC Secundaria LAN (192.168.1.150) con App 2.2.0 y Servidor Principal aún en 1.8.5 (incluso con isCritical=true):
+      //    NO habilita ni backendUpdate ni frontendUpdate (waitingForMainServerUpdate == true) para impedir que un cajero adelante la Secundaria.
+      SharedPreferences.setMockInitialValues({
+        'pos_api': 'http://192.168.1.150/Sistema_POS/pos-backend/public/api',
+      });
+      service.configureForTesting(
+        httpClient: buildOtaMockClient(
+          remoteBackendVersion: '1.8.5',
+          backendHasUpdate: true,
+          frontendHasUpdate: true,
+          isCritical: true,
+        ),
+        frontendVersionProvider: () async => '2.2.0',
+        isLocalMachineChecker: (_) async => false,
+        forceAllowInDebug: true,
+      );
+
+      final secBlockedUntilMain = await service.checkUpdate();
+      expect(secBlockedUntilMain.isSecondaryLanTerminal, isTrue);
+      expect(secBlockedUntilMain.waitingForMainServerUpdate, isTrue);
+      expect(secBlockedUntilMain.waitingMainServerTargetVersion, '2.2.1');
+      expect(secBlockedUntilMain.heldFrontendVersion, '2.2.1');
+      expect(secBlockedUntilMain.frontendUpdate, isNull);
+      expect(secBlockedUntilMain.backendUpdate, isNull);
+      expect(secBlockedUntilMain.hasAny, isFalse);
+      expect(secBlockedUntilMain.canAutoUpdate, isFalse);
+      expect(secBlockedUntilMain.isFullSystemUpdate, isFalse);
+      expect(secBlockedUntilMain.hasRemoteBackendPendingNotice, isTrue);
+      expect(secBlockedUntilMain.remoteBackendPendingInfo?.canAutoUpdate, isFalse);
+      expect(secBlockedUntilMain.remoteBackendPendingInfo?.downloadUrl, isEmpty);
+      expect(
+        secBlockedUntilMain.remoteBackendNotice,
+        contains('Primero debés actualizar la PC Servidor Principal (192.168.1.150'),
+      );
+
+      await tester.pump();
+      expect(find.text('Actualizar'), findsNothing);
+      expect(find.textContaining('Novedades'), findsNothing);
+
+      // 3) Apenas la PC Principal actualiza su Backend a 2.2.1 (backendHasUpdate == false):
+      //    waitingForMainServerUpdate pasa a false y la Secundaria habilita normalmente "Actualiz. App" (solo Frontend).
+      service.configureForTesting(
+        httpClient: buildOtaMockClient(
+          remoteBackendVersion: '2.2.1',
+          backendHasUpdate: false,
+          frontendHasUpdate: true,
+        ),
+        frontendVersionProvider: () async => '2.2.0',
+        isLocalMachineChecker: (_) async => false,
+        forceAllowInDebug: true,
+      );
+
+      final secReadyForAppOnly = await service.checkUpdate();
+      expect(secReadyForAppOnly.isSecondaryLanTerminal, isTrue);
+      expect(secReadyForAppOnly.waitingForMainServerUpdate, isFalse);
+      expect(secReadyForAppOnly.backendUpdate, isNull);
+      expect(secReadyForAppOnly.frontendUpdate?.version, '2.2.1');
+      expect(secReadyForAppOnly.hasAny, isTrue);
+      expect(secReadyForAppOnly.canAutoUpdate, isTrue);
+      expect(secReadyForAppOnly.isFullSystemUpdate, isFalse);
+      expect(secReadyForAppOnly.hasRemoteBackendPendingNotice, isFalse);
+
+      await tester.pump();
+      expect(find.text('Actualizar'), findsOneWidget);
+
+      // 4) PC Secundaria LAN ya en 2.2.1 mientras la PC Principal sigue en 1.8.5:
+      //    hasAny == false, barra superior NO muestra badge permanente "Actualizar", y conserva aviso informativo.
+      service.configureForTesting(
+        httpClient: buildOtaMockClient(
+          remoteBackendVersion: '1.8.5',
+          backendHasUpdate: true,
+          frontendHasUpdate: false,
+        ),
+        frontendVersionProvider: () async => '2.2.1',
+        isLocalMachineChecker: (_) async => false,
+        forceAllowInDebug: true,
+      );
+
+      final secAlreadyUpdated = await service.checkUpdate();
+      expect(secAlreadyUpdated.isSecondaryLanTerminal, isTrue);
+      expect(secAlreadyUpdated.waitingForMainServerUpdate, isTrue);
+      expect(secAlreadyUpdated.frontendUpdate, isNull);
+      expect(secAlreadyUpdated.backendUpdate, isNull);
+      expect(secAlreadyUpdated.hasAny, isFalse);
+      expect(secAlreadyUpdated.hasRemoteBackendPendingNotice, isTrue);
+      expect(secAlreadyUpdated.remoteServerHost, '192.168.1.150');
+      expect(secAlreadyUpdated.remoteBackendNotice, contains('192.168.1.150'));
+      expect(secAlreadyUpdated.remoteBackendNotice, contains('v1.8.5'));
+      expect(secAlreadyUpdated.remoteBackendNotice, contains('v2.2.1'));
+
+      await tester.pump();
+      expect(find.text('Actualizar'), findsNothing);
+    });
+
+    test(
+        'OTA-02: cuando throwErrors=true y falla la conexión, distingue entre servidor principal (con IP/host) en Caja Secundaria LAN y servidor local en PC Principal',
+        () async {
+      final service = UpdateService();
+
+      // 1) Caja Secundaria LAN con SocketException -> menciona servidor principal + IP
+      SharedPreferences.setMockInitialValues({
+        'pos_api': 'http://192.168.1.150:8000/Sistema_POS/pos-backend/public/api',
+      });
+      service.configureForTesting(
+        httpClient: MockClient((_) async {
+          throw const SocketException('Connection refused');
+        }),
+        frontendVersionProvider: () async => '2.2.1',
+        isLocalMachineChecker: (_) async => false,
+        forceAllowInDebug: true,
+      );
+
+      await expectLater(
+        () => service.checkUpdate(throwErrors: true),
+        throwsA(
+          predicate(
+            (e) =>
+                e.toString().contains(
+                    'El servidor principal (192.168.1.150) está apagado o inaccesible.') &&
+                !e.toString().contains('servidor local'),
+          ),
+        ),
+      );
+
+      // 2) Caja Secundaria LAN con TimeoutException -> menciona servidor principal + IP (Timeout)
+      service.configureForTesting(
+        httpClient: MockClient((_) async {
+          throw TimeoutException('Timed out');
+        }),
+        frontendVersionProvider: () async => '2.2.1',
+        isLocalMachineChecker: (_) async => false,
+        forceAllowInDebug: true,
+      );
+
+      await expectLater(
+        () => service.checkUpdate(throwErrors: true),
+        throwsA(
+          predicate(
+            (e) =>
+                e.toString().contains(
+                    'El servidor principal (192.168.1.150) está apagado o iniciando (Timeout).') &&
+                !e.toString().contains('servidor local'),
+          ),
+        ),
+      );
+
+      // 3) PC Principal con SocketException -> mantiene mensaje de servidor local
+      SharedPreferences.setMockInitialValues({
+        'pos_api': 'http://127.0.0.1/Sistema_POS/pos-backend/public/api',
+      });
+      service.configureForTesting(
+        httpClient: MockClient((_) async {
+          throw const SocketException('Connection refused');
+        }),
+        frontendVersionProvider: () async => '2.2.1',
+        isLocalMachineChecker: (_) async => true,
+        forceAllowInDebug: true,
+      );
+
+      await expectLater(
+        () => service.checkUpdate(throwErrors: true),
+        throwsA(
+          predicate(
+            (e) => e
+                .toString()
+                .contains('El servidor local está apagado o inaccesible.'),
+          ),
+        ),
+      );
+    });
   });
 }

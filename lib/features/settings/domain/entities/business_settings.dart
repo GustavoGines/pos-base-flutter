@@ -106,8 +106,8 @@ class BusinessSettings extends Equatable {
     final exp = localLicenseExpiresAt;
     if (exp == null) return null;
     final now = DateTime.now();
-    final expDay = DateTime(exp.year, exp.month, exp.day);
-    final nowDay = DateTime(now.year, now.month, now.day);
+    final expDay = DateTime.utc(exp.year, exp.month, exp.day);
+    final nowDay = DateTime.utc(now.year, now.month, now.day);
     return expDay.difference(nowDay).inDays;
   }
 

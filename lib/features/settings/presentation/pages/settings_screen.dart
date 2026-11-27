@@ -2291,6 +2291,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
           barrierDismissible: true,
           builder: (_) => UpdateDialog(updateInfo: backendUpdate),
         );
+      } else if (result.hasRemoteBackendPendingNotice) {
+        SnackBarService.info(context, result.remoteBackendNotice!);
       } else {
         SnackBarService.success(
             context, 'Tu sistema está actualizado (v$_appVersion)');

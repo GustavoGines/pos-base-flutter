@@ -12,10 +12,12 @@ import 'package:frontend_desktop/core/utils/search_text_utils.dart';
 import 'package:frontend_desktop/core/utils/snack_bar_service.dart';
 import 'package:frontend_desktop/features/auth/presentation/providers/auth_provider.dart';
 import 'package:frontend_desktop/features/catalog/domain/entities/product.dart';
+import 'package:frontend_desktop/features/catalog/domain/entities/rubro.dart';
 import 'package:frontend_desktop/features/catalog/presentation/providers/catalog_provider.dart';
 import 'package:frontend_desktop/features/offers/presentation/providers/offer_provider.dart';
 import 'package:frontend_desktop/features/pos/domain/entities/cart_item.dart';
 import 'package:frontend_desktop/features/pos/domain/services/hardware_calculator_engine.dart';
+import 'package:frontend_desktop/features/pos/domain/services/hardware_catalog_advisor.dart';
 import 'package:frontend_desktop/features/pos/presentation/providers/pos_provider.dart';
 import 'package:frontend_desktop/features/quotes/data/quote_repository.dart';
 import 'package:frontend_desktop/features/quotes/presentation/providers/quote_provider.dart';
@@ -101,6 +103,9 @@ class _PosHardwareCalculatorDialogState
   List<Product> _searchResults = [];
   Product? _selectedProduct;
   HardwareCalcTab? _selectedProductInitialTab;
+  Map<String, dynamic>? _selectedProductResolvedConfig;
+  bool _selectedProductHadExplicitMeasure = false;
+  final Set<String> _hydratedAdvisorTokens = <String>{};
   int _selectRequestSeq = 0;
   bool _skuConfigDirty = false;
 
@@ -126,7 +131,8 @@ class _PosHardwareCalculatorDialogState
   bool _woodRoundToFullPack = false;
 
   // ── Controles Pestaña 2: Chapas / Techos ────────────────────────────────
-  bool _roofUseDirectM2 = false;
+  RoofInputMode _roofInputMode = RoofInputMode.singleSlope;
+  bool get _roofUseDirectM2 => _roofInputMode == RoofInputMode.directM2;
   final _roofWidthCtrl = TextEditingController(text: '6');
   final _roofSlopeLengthCtrl = TextEditingController(text: '4');
   final _roofDirectM2Ctrl = TextEditingController(text: '24');
@@ -138,9 +144,15 @@ class _PosHardwareCalculatorDialogState
   RoofPricingMode _roofPricingMode = RoofPricingMode.perSheet;
 
   // ── Controles Pestaña 3: Pintura / Membrana ─────────────────────────────
-  bool _paintUseDirectM2 = false;
+  PaintSurfaceMode _paintSurfaceMode = PaintSurfaceMode.singleSurface;
   final _paintWallWidthCtrl = TextEditingController(text: '5');
   final _paintWallHeightCtrl = TextEditingController(text: '2.60');
+  final _paintRoomWidthCtrl = TextEditingController(text: '4');
+  final _paintRoomLengthCtrl = TextEditingController(text: '3');
+  final _paintRoomHeightCtrl = TextEditingController(text: '2.50');
+  bool _paintIncludeCeiling = false;
+  int _paintDoorsCount = 0;
+  int _paintWindowsCount = 0;
   final _paintDirectM2Ctrl = TextEditingController(text: '13');
   int _paintCoats = 2;
   PaintYieldMode _paintYieldMode = PaintYieldMode.perCoat;
@@ -162,12 +174,16 @@ class _PosHardwareCalculatorDialogState
     HardwareKeyboard.instance.addHandler(_handleF7SkuHistoryKey);
     _tabController = TabController(length: 3, vsync: this);
     _tabController.addListener(() {
-      if (mounted) setState(() {});
+      if (mounted) {
+        setState(() {});
+        _scheduleAdvisorRemoteHydrationIfNeeded();
+      }
     });
 
     // Inicializar lista de precios desde el provider correspondiente
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted) return;
+      _scheduleAdvisorRemoteHydrationIfNeeded();
       if (widget.target == HardwareCalculatorTarget.quote) {
         final qProv = context.read<QuoteProvider>();
         setState(() {
@@ -220,6 +236,9 @@ class _PosHardwareCalculatorDialogState
     _sheetLongOverlapCmCtrl.dispose();
     _paintWallWidthCtrl.dispose();
     _paintWallHeightCtrl.dispose();
+    _paintRoomWidthCtrl.dispose();
+    _paintRoomLengthCtrl.dispose();
+    _paintRoomHeightCtrl.dispose();
     _paintDirectM2Ctrl.dispose();
     _paintYieldCtrl.dispose();
     _paintContainerLitersCtrl.dispose();
@@ -244,80 +263,111 @@ class _PosHardwareCalculatorDialogState
       product: product,
     );
 
+    final textDetect = HardwareCalculatorEngine.analyzeProductText(
+      name: product.name,
+      technicalSpec: product.technicalSpec,
+    );
+    final explicitMeasure =
+        (product.calcConfig != null && product.calcConfig!.isNotEmpty) ||
+            textDetect.detectedLength;
+
     setState(() {
       _selectedProduct = product;
+      _selectedProductResolvedConfig = Map<String, dynamic>.from(config);
+      _selectedProductHadExplicitMeasure = explicitMeasure;
       _productSearchCtrl.clear();
       _searchResults = [];
       _skuConfigDirty = false;
       _currentItemAdded = false;
 
-      final type = config['type']?.toString() ?? 'wood';
-      _missingWoodWidthWarning = autoRes.missingWidthWarning && type == 'wood';
-      _detectedWoodThicknessLabel = autoRes.detectedThicknessLabel;
-      if (type == 'roof') {
-        _tabController.index = 1;
-        _selectedProductInitialTab = HardwareCalcTab.roof;
-        final nomW = _toDouble(config['nominal_width_m'], 1.10);
-        final useW = _toDouble(config['useful_width_m'], 1.00);
-        final lenM = _toDouble(config['length_m'], 4.50);
-        final overlapM = _toDouble(config['longitudinal_overlap_m'], 0.20);
-        _sheetNominalWidthMCtrl.text = _fmtInput(nomW);
-        _sheetUsefulWidthMCtrl.text = _fmtInput(useW);
-        _sheetLengthMCtrl.text = _fmtInput(lenM);
-        _sheetLongOverlapCmCtrl.text = _fmtInput(overlapM * 100, decimals: 0);
-        final pm = config['pricing_mode']?.toString() ?? 'per_sheet';
-        _roofPricingMode = pm == 'per_linear_meter'
-            ? RoofPricingMode.perLinearMeter
-            : (pm == 'per_m2' ? RoofPricingMode.perM2 : RoofPricingMode.perSheet);
-      } else if (type == 'paint') {
-        _tabController.index = 2;
-        _selectedProductInitialTab = HardwareCalcTab.paint;
-        final yld = _toDouble(config['yield_m2_per_liter'], 10.0);
-        final cap = _toDouble(config['container_liters'], 4.0);
-        final coats = (config['default_coats'] as num?)?.toInt() ?? 2;
-        final ym = config['yield_mode']?.toString() ?? 'per_coat';
-        _paintYieldCtrl.text = _fmtInput(yld);
-        _paintContainerLitersCtrl.text = _fmtInput(cap);
-        _paintCoats = coats.clamp(1, 20);
-        _paintYieldMode = ym == 'final_total'
-            ? PaintYieldMode.finalTotal
-            : PaintYieldMode.perCoat;
-      } else {
-        _tabController.index = 0;
-        _selectedProductInitialTab = HardwareCalcTab.wood;
-        final preset = config['inch_preset']?.toString() ?? '4';
-        final nomW = _toDouble(config['nominal_width_m'], 0.1016);
-        final useW = _toDouble(config['useful_width_m'], 0.088);
-        final lenM = _toDouble(config['length_m'], 3.00);
-        final packSize = (config['boards_per_pack'] as num?)?.toInt() ?? 10;
-        final roundPack = config['round_to_full_pack'] == true;
-        final waste = _toDouble(config['default_waste_pct'], 10.0);
-        final pm = config['pricing_mode']?.toString() ?? 'per_board';
-        final basis = config['m2_billing_basis']?.toString() ?? 'nominal';
+      _applyConfigMapToForm(
+        config,
+        missingWoodWidthWarning: autoRes.missingWidthWarning,
+        detectedWoodThicknessLabel: autoRes.detectedThicknessLabel,
+      );
+    });
+    _scheduleAdvisorRemoteHydrationIfNeeded();
+  }
 
-        _woodInchPreset = preset;
-        _woodNominalWidthCmCtrl.text = _fmtInput(nomW * 100);
-        _woodUsefulWidthCmCtrl.text = _fmtInput(useW * 100);
-        _woodBoardLengthMCtrl.text = _fmtInput(lenM);
-        _woodBoardsPerPackCtrl.text = packSize.toString();
-        _woodRoundToFullPack = roundPack;
-        _woodWastePct = waste;
-        _woodM2Basis =
-            basis == 'useful' ? M2BillingBasis.useful : M2BillingBasis.nominal;
-        switch (pm) {
-          case 'per_m2':
-            _woodPricingMode = WoodPricingMode.perM2;
-            break;
-          case 'per_linear_meter':
-            _woodPricingMode = WoodPricingMode.perLinearMeter;
-            break;
-          case 'per_pack':
-            _woodPricingMode = WoodPricingMode.perPack;
-            break;
-          default:
-            _woodPricingMode = WoodPricingMode.perBoard;
-        }
+  void _applyConfigMapToForm(
+    Map<String, dynamic> config, {
+    bool missingWoodWidthWarning = false,
+    String? detectedWoodThicknessLabel,
+  }) {
+    final type = config['type']?.toString() ?? 'wood';
+    _missingWoodWidthWarning = missingWoodWidthWarning && type == 'wood';
+    _detectedWoodThicknessLabel = detectedWoodThicknessLabel;
+    if (type == 'roof') {
+      _tabController.index = 1;
+      _selectedProductInitialTab = HardwareCalcTab.roof;
+      final nomW = _toDouble(config['nominal_width_m'], 1.10);
+      final useW = _toDouble(config['useful_width_m'], 1.00);
+      final lenM = _toDouble(config['length_m'], 4.50);
+      final overlapM = _toDouble(config['longitudinal_overlap_m'], 0.20);
+      _sheetNominalWidthMCtrl.text = _fmtInput(nomW);
+      _sheetUsefulWidthMCtrl.text = _fmtInput(useW);
+      _sheetLengthMCtrl.text = _fmtInput(lenM);
+      _sheetLongOverlapCmCtrl.text = _fmtInput(overlapM * 100, decimals: 0);
+      final pm = config['pricing_mode']?.toString() ?? 'per_sheet';
+      _roofPricingMode = pm == 'per_linear_meter'
+          ? RoofPricingMode.perLinearMeter
+          : (pm == 'per_m2' ? RoofPricingMode.perM2 : RoofPricingMode.perSheet);
+    } else if (type == 'paint') {
+      _tabController.index = 2;
+      _selectedProductInitialTab = HardwareCalcTab.paint;
+      final yld = _toDouble(config['yield_m2_per_liter'], 10.0);
+      final cap = _toDouble(config['container_liters'], 4.0);
+      final coats = (config['default_coats'] as num?)?.toInt() ?? 2;
+      final ym = config['yield_mode']?.toString() ?? 'per_coat';
+      _paintYieldCtrl.text = _fmtInput(yld);
+      _paintContainerLitersCtrl.text = _fmtInput(cap);
+      _paintCoats = coats.clamp(1, 20);
+      _paintYieldMode =
+          ym == 'final_total' ? PaintYieldMode.finalTotal : PaintYieldMode.perCoat;
+    } else {
+      _tabController.index = 0;
+      _selectedProductInitialTab = HardwareCalcTab.wood;
+      final preset = config['inch_preset']?.toString() ?? '4';
+      final nomW = _toDouble(config['nominal_width_m'], 0.1016);
+      final useW = _toDouble(config['useful_width_m'], 0.088);
+      final lenM = _toDouble(config['length_m'], 3.00);
+      final packSize = (config['boards_per_pack'] as num?)?.toInt() ?? 10;
+      final roundPack = config['round_to_full_pack'] == true;
+      final waste = _toDouble(config['default_waste_pct'], 10.0);
+      final pm = config['pricing_mode']?.toString() ?? 'per_board';
+      final basis = config['m2_billing_basis']?.toString() ?? 'nominal';
+
+      _woodInchPreset = preset;
+      _woodNominalWidthCmCtrl.text = _fmtInput(nomW * 100);
+      _woodUsefulWidthCmCtrl.text = _fmtInput(useW * 100);
+      _woodBoardLengthMCtrl.text = _fmtInput(lenM);
+      _woodBoardsPerPackCtrl.text = packSize.toString();
+      _woodRoundToFullPack = roundPack;
+      _woodWastePct = waste;
+      _woodM2Basis =
+          basis == 'useful' ? M2BillingBasis.useful : M2BillingBasis.nominal;
+      switch (pm) {
+        case 'per_m2':
+          _woodPricingMode = WoodPricingMode.perM2;
+          break;
+        case 'per_linear_meter':
+          _woodPricingMode = WoodPricingMode.perLinearMeter;
+          break;
+        case 'per_pack':
+          _woodPricingMode = WoodPricingMode.perPack;
+          break;
+        default:
+          _woodPricingMode = WoodPricingMode.perBoard;
       }
+    }
+  }
+
+  void _restoreSelectedSkuOriginalConfig() {
+    final original = _selectedProductResolvedConfig;
+    if (_selectedProduct == null || original == null) return;
+    setState(() {
+      _applyConfigMapToForm(original);
+      _skuConfigDirty = false;
     });
   }
 
@@ -465,10 +515,20 @@ class _PosHardwareCalculatorDialogState
     return false;
   }
 
-  /// Guarda silenciosamente el `calc_config` en caché local (0 ms) y en el servidor (`PATCH /calc-config`).
+  /// Guarda silenciosamente el `calc_config` en caché local (0 ms) y en el servidor (`PATCH /calc-config`),
+  /// únicamente cuando el cambio corresponde legítimamente al SKU seleccionado y no a una simulación
+  /// de otra capacidad/medida o pestaña distinta.
   Future<void> _persistSelectedProductConfigIfNeeded() async {
     final prod = _selectedProduct;
     if (prod == null || prod.id <= 0) return;
+    if (!_skuConfigDirty) return;
+    if (_selectedProductInitialTab != null &&
+        _activeTab != _selectedProductInitialTab) {
+      return;
+    }
+    if (_computeActiveCatalogAdvice().skuConflict != null) {
+      return;
+    }
     if (!_activeSummary().isValid) return;
     final snapshot = _buildCurrentConfigSnapshot();
     if (!_isValidConfigSnapshot(snapshot)) return;
@@ -479,6 +539,155 @@ class _PosHardwareCalculatorDialogState
       // Fire-and-forget al servidor para no demorar la respuesta visual del mostrador
       unawaited(catalogProv.updateProductCalcConfigFromPos(prod.id, snapshot));
     } catch (_) {}
+  }
+
+  /// En catálogos grandes (`>500` SKUs), hidrata por única vez por palabra raíz simple
+  /// (`LIKE '%token%'` compatible con servidores v1.4.4, v1.8.5 y v2.2.1).
+  void _scheduleAdvisorRemoteHydrationIfNeeded() {
+    if (!mounted) return;
+    CatalogProvider catalog;
+    try {
+      catalog = context.read<CatalogProvider>();
+    } catch (_) {
+      return;
+    }
+    if (!catalog.safeHasMoreCatalogPages) return;
+
+    String token;
+    final brandName = _selectedProduct?.brand?.name.trim() ?? '';
+    if (brandName.length >= 3 && !brandName.contains(' ')) {
+      token = brandName;
+    } else {
+      switch (_activeTab) {
+        case HardwareCalcTab.wood:
+          token = 'Machimbre';
+          break;
+        case HardwareCalcTab.roof:
+          token = 'Chapa';
+          break;
+        case HardwareCalcTab.paint:
+          token = _paintYieldMode == PaintYieldMode.finalTotal
+              ? 'Membrana'
+              : ((_parseNum(_paintYieldCtrl.text) - 12.0).abs() < 0.6
+                  ? 'Sintetico'
+                  : 'Latex');
+          break;
+      }
+    }
+
+    final key = token.toLowerCase();
+    if (_hydratedAdvisorTokens.contains(key)) return;
+    _hydratedAdvisorTokens.add(key);
+
+    unawaited(() async {
+      try {
+        final remote = await catalog.searchProductsRemote(token, perPage: 40);
+        if (!mounted || remote.isEmpty) return;
+        catalog.registerRecentlySeenProducts(remote);
+        setState(() {});
+      } catch (_) {}
+    }());
+  }
+
+  List<Product> _collectEligibleAdvisorCandidates() {
+    CatalogProvider catalog;
+    try {
+      catalog = context.read<CatalogProvider>();
+    } catch (_) {
+      return const [];
+    }
+    final raw = catalog.collectInMemoryActiveCandidates();
+    if (raw.isEmpty) return const [];
+
+    SettingsProvider? settingsProv;
+    try {
+      settingsProv = context.read<SettingsProvider>();
+    } catch (_) {}
+    List<Rubro> rubros = const [];
+    try {
+      rubros = catalog.rubros;
+    } catch (_) {}
+
+    if (settingsProv == null) return raw;
+    return raw.where((p) {
+      try {
+        return settingsProv!.canUseHardwareCalculatorFor(
+          product: p,
+          rubros: rubros,
+        );
+      } catch (_) {
+        return true;
+      }
+    }).toList(growable: false);
+  }
+
+  HardwareCatalogAdvice _computeActiveCatalogAdvice() {
+    final candidates = _collectEligibleAdvisorCandidates();
+    final selected = _selectedProduct;
+    // Incluir también el SKU seleccionado (con su config original resuelta si no venía en servidor)
+    final effectiveSelected = (selected != null &&
+            (selected.calcConfig == null || selected.calcConfig!.isEmpty) &&
+            _selectedProductHadExplicitMeasure &&
+            _selectedProductResolvedConfig != null)
+        ? selected.copyWith(calcConfig: _selectedProductResolvedConfig)
+        : selected;
+
+    switch (_activeTab) {
+      case HardwareCalcTab.wood:
+        final area = _woodUseDirectM2
+            ? _parseNum(_woodDirectM2Ctrl.text)
+            : (_parseNum(_woodRoomWidthCtrl.text) *
+                _parseNum(_woodRoomLengthCtrl.text));
+        return HardwareCatalogAdvisor.evaluateWood(
+          candidates: candidates,
+          priceResolver: _resolveUnitPriceForProduct,
+          targetAreaM2: area,
+          wastePercent: _woodWastePct,
+          formInchPreset: _woodInchPreset,
+          formNominalWidthM: _parseNum(_woodNominalWidthCmCtrl.text) / 100.0,
+          formUsefulWidthM: _parseNum(_woodUsefulWidthCmCtrl.text) / 100.0,
+          formBoardLengthM: _parseNum(_woodBoardLengthMCtrl.text),
+          formPricingMode: _woodPricingMode,
+          formM2Basis: _woodM2Basis,
+          formBoardsPerPack:
+              int.tryParse(_woodBoardsPerPackCtrl.text.trim()) ?? 10,
+          formRoundToFullPack: _woodRoundToFullPack,
+          selectedProduct: effectiveSelected,
+          selectedProductInitialTab: _selectedProductInitialTab,
+        );
+      case HardwareCalcTab.roof:
+        return HardwareCatalogAdvisor.evaluateRoof(
+          candidates: candidates,
+          priceResolver: _resolveUnitPriceForProduct,
+          inputMode: _roofInputMode,
+          roofWidthM: _parseNum(_roofWidthCtrl.text),
+          roofSlopeLengthM: _parseNum(_roofSlopeLengthCtrl.text),
+          directAreaM2: _parseNum(_roofDirectM2Ctrl.text),
+          wastePercent: _roofWastePct,
+          formNominalWidthM: _parseNum(_sheetNominalWidthMCtrl.text),
+          formUsefulWidthM: _parseNum(_sheetUsefulWidthMCtrl.text),
+          formSheetLengthM: _parseNum(_sheetLengthMCtrl.text),
+          longitudinalOverlapM: _parseNum(_sheetLongOverlapCmCtrl.text) / 100.0,
+          formPricingMode: _roofPricingMode,
+          selectedProduct: effectiveSelected,
+          selectedProductInitialTab: _selectedProductInitialTab,
+        );
+      case HardwareCalcTab.paint:
+        final surf = _resolvePaintSurfaceInput();
+        return HardwareCatalogAdvisor.evaluatePaint(
+          candidates: candidates,
+          priceResolver: _resolveUnitPriceForProduct,
+          surfaceAreaM2: surf.areaM2,
+          coats: _paintCoats,
+          formYieldM2PerLiter: _parseNum(_paintYieldCtrl.text),
+          formContainerLiters: _parseNum(_paintContainerLitersCtrl.text),
+          formYieldMode: _paintYieldMode,
+          surfaceContextNote: surf.contextNote,
+          selectedProduct: effectiveSelected,
+          selectedProductInitialTab: _selectedProductInitialTab,
+          allowMultiSizeCombo: true,
+        );
+    }
   }
 
   List<Product> _resolveRecentSkuProducts(
@@ -802,7 +1011,7 @@ class _PosHardwareCalculatorDialogState
   }
 
   RoofCalculationResult _computeRoof() {
-    if (_roofUseDirectM2) {
+    if (_roofInputMode == RoofInputMode.directM2) {
       return HardwareCalculatorEngine.calculateRoofByArea(
         targetAreaM2: _parseNum(_roofDirectM2Ctrl.text),
         sheetNominalWidthM: _parseNum(_sheetNominalWidthMCtrl.text),
@@ -820,21 +1029,83 @@ class _PosHardwareCalculatorDialogState
       sheetLengthM: _parseNum(_sheetLengthMCtrl.text),
       longitudinalOverlapM: _parseNum(_sheetLongOverlapCmCtrl.text) / 100.0,
       pricingMode: _roofPricingMode,
+      slopesCount: _roofInputMode == RoofInputMode.gableTwoSlopes ? 2 : 1,
     );
   }
 
+  ({
+    double areaM2,
+    String? error,
+    String? contextNote,
+    PaintRoomDimensionsResult? room,
+  }) _resolvePaintSurfaceInput() {
+    switch (_paintSurfaceMode) {
+      case PaintSurfaceMode.directM2:
+        return (
+          areaM2: _parseNum(_paintDirectM2Ctrl.text),
+          error: null,
+          contextNote: null,
+          room: null,
+        );
+      case PaintSurfaceMode.singleSurface:
+        return (
+          areaM2: _parseNum(_paintWallWidthCtrl.text) *
+              _parseNum(_paintWallHeightCtrl.text),
+          error: null,
+          contextNote: null,
+          room: null,
+        );
+      case PaintSurfaceMode.roomFourWalls:
+        final rw = _parseNum(_paintRoomWidthCtrl.text);
+        final rl = _parseNum(_paintRoomLengthCtrl.text);
+        final rh = _parseNum(_paintRoomHeightCtrl.text);
+        final room = HardwareCalculatorEngine.calculateRoomPaintSurface(
+          roomWidthM: rw,
+          roomLengthM: rl,
+          wallHeightM: rh,
+          includeCeiling: _paintIncludeCeiling,
+          doorsCount: _paintDoorsCount,
+          windowsCount: _paintWindowsCount,
+        );
+        if (!room.isValid) {
+          return (
+            areaM2: 0,
+            error: room.errorMessage,
+            contextNote: null,
+            room: room,
+          );
+        }
+        final ceilingPart = _paintIncludeCeiling ? ' + techo' : '';
+        final openingsPart = room.openingsDeductedM2 > 0
+            ? ' - ${_fmtInput(room.openingsDeductedM2)}m2 abert.'
+            : '';
+        final ctxNote =
+            'Pieza ${_fmtInput(rw)}x${_fmtInput(rl)}x${_fmtInput(rh)}m$ceilingPart$openingsPart';
+        return (
+          areaM2: room.netAreaM2,
+          error: null,
+          contextNote: ctxNote,
+          room: room,
+        );
+    }
+  }
+
   PaintCalculationResult _computePaint() {
-    final area = _paintUseDirectM2
-        ? _parseNum(_paintDirectM2Ctrl.text)
-        : (_parseNum(_paintWallWidthCtrl.text) *
-            _parseNum(_paintWallHeightCtrl.text));
+    final surf = _resolvePaintSurfaceInput();
+    if (surf.error != null) {
+      return PaintCalculationResult(
+        isValid: false,
+        errorMessage: surf.error,
+      );
+    }
     return HardwareCalculatorEngine.calculatePaint(
-      surfaceAreaM2: area,
+      surfaceAreaM2: surf.areaM2,
       coats: _paintCoats,
       yieldM2PerLiter: _parseNum(_paintYieldCtrl.text),
       containerLiters: _parseNum(_paintContainerLitersCtrl.text),
       yieldMode: _paintYieldMode,
       wastePercent: _paintWastePct,
+      surfaceContextNote: surf.contextNote,
     );
   }
 
@@ -897,7 +1168,9 @@ class _PosHardwareCalculatorDialogState
             : '';
         final roofSecondarySubtitle = r.isAreaEstimate
             ? 'Estimado p/ ${r.roofAreaM2.toQty()} m²${r.wastePercent > 0 ? " (+${r.wastePercent.toInt()}%)" : ""} · cubre ${r.usefulAreaCoveredM2.toQty()} m² útiles · ${r.totalLinearMeters.toQty()} ml'
-            : '${r.columnsAcrossWidth} ${r.columnsAcrossWidth == 1 ? "hilada" : "hiladas"} × ${r.rowsAlongSlope} ${r.rowsAlongSlope == 1 ? "tramo" : "tramos"} · cubre ${r.coveredSlopeLengthM.toQty()}m p/ ${r.roofSlopeLengthM.toQty()}m$roofSurplusText · ${r.totalLinearMeters.toQty()} ml';
+            : (r.slopesCount == 2
+                ? '2 Aguas (${r.columnsAcrossWidth} ${r.columnsAcrossWidth == 1 ? "hilada" : "hiladas"} × ${r.rowsAlongSlope} ${r.rowsAlongSlope == 1 ? "tramo" : "tramos"} c/u) · cubre ${r.coveredSlopeLengthM.toQty()}m p/ ${r.roofSlopeLengthM.toQty()}m$roofSurplusText · ${r.totalLinearMeters.toQty()} ml'
+                : '${r.columnsAcrossWidth} ${r.columnsAcrossWidth == 1 ? "hilada" : "hiladas"} × ${r.rowsAlongSlope} ${r.rowsAlongSlope == 1 ? "tramo" : "tramos"} · cubre ${r.coveredSlopeLengthM.toQty()}m p/ ${r.roofSlopeLengthM.toQty()}m$roofSurplusText · ${r.totalLinearMeters.toQty()} ml');
         return (
           isValid: true,
           error: null,
@@ -923,6 +1196,9 @@ class _PosHardwareCalculatorDialogState
             complements: const [],
           );
         }
+        final paintSub = _paintSurfaceMode == PaintSurfaceMode.roomFourWalls
+            ? '${r.surfaceAreaM2.toQty()} m² · $_paintCoats ${_paintCoats == 1 ? "mano" : "manos"} · Necesita ${r.totalLitersNeeded.toQty()} L/Kg → Lleva ${r.totalLitersDelivered.toQty()} L/Kg'
+            : 'Necesita ${r.totalLitersNeeded.toQty()} L/Kg totales → Lleva ${r.totalLitersDelivered.toQty()} L/Kg';
         return (
           isValid: true,
           error: null,
@@ -930,8 +1206,7 @@ class _PosHardwareCalculatorDialogState
           billingUnit: r.billingUnitLabel,
           primaryHeadline:
               '${r.containersNeeded} ${r.containersNeeded == 1 ? "Envase" : "Envases"} de ${_fmtInput(r.containerLiters)} L/Kg',
-          secondarySubtitle:
-              'Necesita ${r.totalLitersNeeded.toQty()} L/Kg totales → Lleva ${r.totalLitersDelivered.toQty()} L/Kg',
+          secondarySubtitle: paintSub,
           customDetailsNote: r.customDetailsNote,
           complements: r.complements,
         );
@@ -1006,17 +1281,235 @@ class _PosHardwareCalculatorDialogState
     }
   }
 
+  /// Si el usuario cambió de capacidad/medida rápida o de pestaña mientras tenía un SKU fijo
+  /// seleccionado, evita subfacturar o sobrefacturar silenciosamente: ofrece cambiar en 1 clic
+  /// al SKU coincidente del catálogo o restaurar la medida original del SKU actual.
+  Future<bool> _ensureNoUnresolvedSkuConflict() async {
+    final prod = _selectedProduct;
+    if (prod == null) return true;
+    final conflict = _computeActiveCatalogAdvice().skuConflict;
+    if (conflict == null) return true;
+
+    final matching = conflict.matchingCatalogSku;
+    final decision = await showDialog<String>(
+      context: context,
+      builder: (ctx) => AppModalShell(
+        title: 'Medida distinta al producto seleccionado',
+        icon: Icons.swap_horiz_rounded,
+        accent: AppModalAccent.amber,
+        compact: true,
+        maxWidth: 480,
+        useAlertDialogWrapper: true,
+        onClose: () => Navigator.pop(ctx, 'cancel'),
+        bodyPadding: const EdgeInsets.fromLTRB(20, 16, 20, 14),
+        body: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(
+              '${conflict.warningMessage}\n\nSi continuás sin cambiar el SKU, se facturará al precio unitario de "${prod.name}" (\$${prod.sellingPrice.toCurrency()}).',
+              style: const TextStyle(fontSize: 13.5, height: 1.4),
+            ),
+            if (matching != null) ...[
+              const SizedBox(height: 10),
+              Container(
+                padding: const EdgeInsets.all(10),
+                decoration: BoxDecoration(
+                  color: const Color(0xFFF0FDF4),
+                  borderRadius: BorderRadius.circular(8),
+                  border: Border.all(color: const Color(0xFF86EFAC)),
+                ),
+                child: Text(
+                  'Sugerido en tu catálogo: "${matching.product.name}" (${matching.quantitySummaryLabel} · Total \$${matching.totalPrice.toCurrency()})',
+                  style: const TextStyle(
+                    fontSize: 12.5,
+                    fontWeight: FontWeight.w700,
+                    color: Color(0xFF14532D),
+                  ),
+                ),
+              ),
+            ],
+          ],
+        ),
+        footerActions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, 'cancel'),
+            child: const Text('Cancelar'),
+          ),
+          OutlinedButton(
+            onPressed: () => Navigator.pop(
+              ctx,
+              matching != null ? 'restore_original' : 'keep_anyway',
+            ),
+            child: Text(
+              matching != null
+                  ? 'Restaurar (${conflict.skuOriginalLabel})'
+                  : 'Usar "${prod.name}" igual',
+            ),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(
+              ctx,
+              matching != null ? 'switch_matching' : 'restore_original',
+            ),
+            child: Text(
+              matching != null
+                  ? 'Usar ${matching.measureChipLabel} (\$${matching.totalPrice.toCurrency()})'
+                  : 'Restaurar (${conflict.skuOriginalLabel})',
+            ),
+          ),
+        ],
+      ),
+    );
+
+    if (!mounted || decision == null || decision == 'cancel') return false;
+    if (decision == 'restore_original') {
+      _restoreSelectedSkuOriginalConfig();
+      return false;
+    }
+    if (decision == 'switch_matching' && matching != null) {
+      await _selectProduct(matching.product);
+      return mounted;
+    }
+    return decision == 'keep_anyway';
+  }
+
+  /// Carga en 1 clic el combo óptimo de 2 envases distintos de la misma línea (ej. 1×4L + 1×1L)
+  /// directamente en el Carrito POS o en el Presupuesto activo.
+  Future<void> _handleApplyPaintCombo(PaintComboSuggestion combo) async {
+    final settings = context.read<SettingsProvider>().settings;
+    final legs = [combo.primaryLeg, combo.secondaryLeg];
+
+    if (widget.target == HardwareCalculatorTarget.quote) {
+      final qProv = context.read<QuoteProvider>();
+      final tierMismatch = qProv.activeTier != _previewTier ||
+          (_previewTier == PriceTier.custom &&
+              qProv.customTierLabel != _previewCustomTierLabel);
+      final hasOtherCartItems = qProv.cart.isNotEmpty &&
+          !(widget.replacingCartItem != null && qProv.cart.length == 1);
+
+      if (tierMismatch && hasOtherCartItems) {
+        final previewLabel =
+            _tierDisplayName(_previewTier, _previewCustomTierLabel);
+        final decision = await showDialog<String>(
+          context: context,
+          builder: (ctx) => AppModalShell(
+            title: 'Lista de precios diferente',
+            icon: Icons.price_change_rounded,
+            accent: AppModalAccent.amber,
+            compact: true,
+            maxWidth: 440,
+            useAlertDialogWrapper: true,
+            onClose: () => Navigator.pop(ctx, 'cancel'),
+            bodyPadding: const EdgeInsets.fromLTRB(20, 16, 20, 14),
+            body: Text(
+              'El presupuesto actual usa "${qProv.activePriceListLabel}" y calculaste con "$previewLabel". ¿Cómo querés continuar?',
+              style: const TextStyle(fontSize: 13.5, height: 1.4),
+            ),
+            footerActions: [
+              TextButton(
+                onPressed: () => Navigator.pop(ctx, 'cancel'),
+                child: const Text('Cancelar'),
+              ),
+              OutlinedButton(
+                onPressed: () => Navigator.pop(ctx, 'keep_cart'),
+                child: Text('Mantener "${qProv.activePriceListLabel}"'),
+              ),
+              FilledButton(
+                onPressed: () => Navigator.pop(ctx, 'change_all'),
+                child: const Text('Cambiar todo el presupuesto'),
+              ),
+            ],
+          ),
+        );
+        if (!mounted || decision == null || decision == 'cancel') return;
+        if (decision == 'change_all') {
+          qProv.setPriceTier(
+            _previewTier,
+            customFactor: _previewCustomFactor,
+            customLabel: _previewCustomTierLabel,
+          );
+        }
+      } else if (tierMismatch) {
+        qProv.setPriceTier(
+          _previewTier,
+          customFactor: _previewCustomFactor,
+          customLabel: _previewCustomTierLabel,
+        );
+      }
+
+      for (var i = 0; i < legs.length; i++) {
+        final leg = legs[i];
+        qProv.addToCart(
+          leg.product,
+          quantity: leg.containersCount.toDouble(),
+          customDetails: leg.customDetailsNote,
+          ignoreFixedPrices: settings?.ignoreProductFixedPrices,
+          replacingItem: i == 0 ? widget.replacingCartItem : null,
+        );
+      }
+    } else {
+      final posProv = context.read<PosProvider>();
+      final offerProv = context.read<OfferProvider>();
+      final tierMismatch = posProv.activeTier != _previewTier ||
+          (_previewTier == PriceTier.custom &&
+              posProv.customTierLabel != _previewCustomTierLabel);
+      if (tierMismatch && posProv.cart.isEmpty) {
+        posProv.setPriceTier(
+          _previewTier,
+          wholesaleFactor: settings?.wholesalePriceFactor,
+          cardFactor: settings?.cardPriceFactor,
+          customFactor: _previewCustomFactor,
+          customLabel: _previewCustomTierLabel,
+        );
+      }
+
+      for (var i = 0; i < legs.length; i++) {
+        final leg = legs[i];
+        final promoPrice = offerProv.getDiscountedPrice(leg.product);
+        final promoOffer = offerProv.getActiveOfferForProduct(
+          leg.product.id,
+          basePrice: leg.product.sellingPrice,
+        );
+        posProv.addCalculatedHardwareItem(
+          leg.product,
+          quantity: leg.containersCount.toDouble(),
+          customDetails: leg.customDetailsNote,
+          overrideTier: _previewTier,
+          overrideCustomFactor: _previewCustomFactor,
+          overrideCustomLabel: _previewCustomTierLabel,
+          promotionalPrice: promoPrice,
+          promotionalLabel: promoOffer?.name,
+          promotionalPeriodType: promoOffer?.periodType,
+          replacingItem: i == 0 ? widget.replacingCartItem : null,
+        );
+      }
+    }
+
+    _recordSkuHistory(product: combo.primaryLeg.product);
+    _recordSkuHistory(product: combo.secondaryLeg.product);
+
+    if (!mounted) return;
+    Navigator.of(context).pop(
+      HardwareCalculatorOutput(
+        product: combo.primaryLeg.product,
+        billingQuantity: combo.primaryLeg.containersCount.toDouble(),
+        customDetails: combo.primaryLeg.customDetailsNote,
+        addedToTarget: true,
+      ),
+    );
+  }
+
   Future<void> _handleAddToTarget({bool closeAfter = true}) async {
-    final summary = _activeSummary();
-    if (!summary.isValid || summary.billingQty <= 0) {
+    final preSummary = _activeSummary();
+    if (!preSummary.isValid || preSummary.billingQty <= 0) {
       SnackBarService.warning(
         context,
-        summary.error ?? 'Revisá las medidas antes de agregar.',
+        preSummary.error ?? 'Revisá las medidas antes de agregar.',
       );
       return;
     }
-    final prod = _selectedProduct;
-    if (prod == null) {
+    if (_selectedProduct == null) {
       SnackBarService.info(
         context,
         'Seleccioná un producto del catálogo arriba para agregar este cálculo.',
@@ -1024,6 +1517,13 @@ class _PosHardwareCalculatorDialogState
       _productSearchFocus.requestFocus();
       return;
     }
+
+    final canProceed = await _ensureNoUnresolvedSkuConflict();
+    if (!canProceed || !mounted) return;
+
+    final summary = _activeSummary();
+    final prod = _selectedProduct;
+    if (prod == null || !summary.isValid || summary.billingQty <= 0) return;
 
     final settings = context.read<SettingsProvider>().settings;
 
@@ -1205,16 +1705,15 @@ class _PosHardwareCalculatorDialogState
   /// Punto 4 UX: "Enviar a Presupuesto" directo desde la calculadora SIN borrar ni alterar
   /// el carrito que el cajero ya tiene armado en la Terminal POS.
   Future<void> _handleSendToStandaloneQuote() async {
-    final summary = _activeSummary();
-    if (!summary.isValid || summary.billingQty <= 0) {
+    final preSummary = _activeSummary();
+    if (!preSummary.isValid || preSummary.billingQty <= 0) {
       SnackBarService.warning(
         context,
-        summary.error ?? 'Revisá las medidas antes de presupuestar.',
+        preSummary.error ?? 'Revisá las medidas antes de presupuestar.',
       );
       return;
     }
-    final prod = _selectedProduct;
-    if (prod == null) {
+    if (_selectedProduct == null) {
       SnackBarService.info(
         context,
         'Seleccioná un producto del catálogo arriba para armar el presupuesto.',
@@ -1222,6 +1721,13 @@ class _PosHardwareCalculatorDialogState
       _productSearchFocus.requestFocus();
       return;
     }
+
+    final canProceed = await _ensureNoUnresolvedSkuConflict();
+    if (!canProceed || !mounted) return;
+
+    final summary = _activeSummary();
+    final prod = _selectedProduct;
+    if (prod == null || !summary.isValid || summary.billingQty <= 0) return;
 
     await _persistSelectedProductConfigIfNeeded();
     if (!mounted) return;
@@ -1731,12 +2237,31 @@ class _PosHardwareCalculatorDialogState
                                     maxLines: 1,
                                     overflow: TextOverflow.ellipsis,
                                   ),
-                                  Text(
-                                    'Cód: ${_selectedProduct!.internalCode} · Stock: ${_selectedProduct!.stock.toQty()} · Precio Lista: \$${_selectedProduct!.sellingPrice.toCurrency()}',
-                                    style: const TextStyle(
-                                      fontSize: 11,
-                                      color: Color(0xFF166534),
-                                    ),
+                                  Builder(
+                                    builder: (_) {
+                                      final activeSum = _activeSummary();
+                                      final missingStock = activeSum.isValid
+                                          ? (activeSum.billingQty -
+                                              _selectedProduct!.stock)
+                                          : 0.0;
+                                      final stockSuffix = missingStock > 1e-6
+                                          ? ' · ⚠️ Faltan ${missingStock.toQty()}'
+                                          : '';
+                                      return Text(
+                                        'Cód: ${_selectedProduct!.internalCode} · Stock: ${_selectedProduct!.stock.toQty()}$stockSuffix · Precio Lista: \$${_selectedProduct!.sellingPrice.toCurrency()}',
+                                        maxLines: 1,
+                                        overflow: TextOverflow.ellipsis,
+                                        style: TextStyle(
+                                          fontSize: 11,
+                                          fontWeight: missingStock > 1e-6
+                                              ? FontWeight.w700
+                                              : FontWeight.w400,
+                                          color: missingStock > 1e-6
+                                              ? Colors.amber.shade900
+                                              : const Color(0xFF166534),
+                                        ),
+                                      );
+                                    },
                                   ),
                                 ],
                               ),
@@ -1747,6 +2272,8 @@ class _PosHardwareCalculatorDialogState
                                   _selectRequestSeq++;
                                   _selectedProduct = null;
                                   _selectedProductInitialTab = null;
+                                  _selectedProductResolvedConfig = null;
+                                  _selectedProductHadExplicitMeasure = false;
                                   _skuConfigDirty = false;
                                   _currentItemAdded = false;
                                 });
@@ -2029,7 +2556,11 @@ class _PosHardwareCalculatorDialogState
 
   // ── PESTAÑA 1: MACHIMBRE / MADERAS ─────────────────────────────────────────
   Widget _buildWoodTab() {
+    context.watch<CatalogProvider>();
     final res = _computeWood();
+    final advice = _computeActiveCatalogAdvice();
+    final roomArea =
+        _parseNum(_woodRoomWidthCtrl.text) * _parseNum(_woodRoomLengthCtrl.text);
     return SingleChildScrollView(
       padding: const EdgeInsets.fromLTRB(14, 8, 14, 6),
       child: Column(
@@ -2068,12 +2599,17 @@ class _PosHardwareCalculatorDialogState
                             ),
                           ],
                           selected: {_woodUseDirectM2},
-                          onSelectionChanged: (s) =>
-                              setState(() => _woodUseDirectM2 = s.first),
+                          onSelectionChanged: (s) => setState(() {
+                            final nextDirect = s.first;
+                            if (nextDirect && !_woodUseDirectM2 && roomArea > 0) {
+                              _woodDirectM2Ctrl.text = _fmtInput(roomArea);
+                            }
+                            _woodUseDirectM2 = nextDirect;
+                          }),
                         ),
                       ),
                       const SizedBox(height: 12),
-                      if (!_woodUseDirectM2)
+                      if (!_woodUseDirectM2) ...[
                         Row(
                           children: [
                             Expanded(
@@ -2100,8 +2636,19 @@ class _PosHardwareCalculatorDialogState
                               ),
                             ),
                           ],
-                        )
-                      else
+                        ),
+                        if (roomArea > 0) ...[
+                          const SizedBox(height: 6),
+                          Text(
+                            'Superficie pieza: ${roomArea.toQty()} m²${_woodWastePct > 0 ? " (+${_woodWastePct.toInt()}% desp. = ${(roomArea * (1 + _woodWastePct / 100)).toQty()} m²)" : ""}',
+                            style: TextStyle(
+                              fontSize: 11.5,
+                              fontWeight: FontWeight.w700,
+                              color: Colors.teal.shade800,
+                            ),
+                          ),
+                        ],
+                      ] else
                         _numField(
                           controller: _woodDirectM2Ctrl,
                           label: 'Superficie total a cubrir',
@@ -2433,6 +2980,7 @@ class _PosHardwareCalculatorDialogState
             const SizedBox(height: 10),
             _buildComplementsBar(res.complements),
           ],
+          _buildCatalogAdvisorSection(advice),
         ],
       ),
     );
@@ -2440,7 +2988,11 @@ class _PosHardwareCalculatorDialogState
 
   // ── PESTAÑA 2: CHAPAS / TECHOS ─────────────────────────────────────────────
   Widget _buildRoofTab() {
+    context.watch<CatalogProvider>();
     final res = _computeRoof();
+    final advice = _computeActiveCatalogAdvice();
+    final singleSlopeArea =
+        _parseNum(_roofWidthCtrl.text) * _parseNum(_roofSlopeLengthCtrl.text);
     return SingleChildScrollView(
       padding: const EdgeInsets.fromLTRB(14, 8, 14, 6),
       child: Column(
@@ -2461,35 +3013,44 @@ class _PosHardwareCalculatorDialogState
                       FittedBox(
                         fit: BoxFit.scaleDown,
                         alignment: Alignment.centerLeft,
-                        child: SegmentedButton<bool>(
+                        child: SegmentedButton<RoofInputMode>(
                           key: const ValueKey('roof_input_mode_segmented'),
                           style: _tealSegmentedStyle,
                           segments: const [
                             ButtonSegment(
-                              value: false,
-                              label: Text('Ancho × Caída',
-                                  style: TextStyle(fontSize: 12)),
-                              icon: Icon(Icons.grid_on_rounded, size: 16),
+                              value: RoofInputMode.singleSlope,
+                              label: Text('1 Agua (A×C)',
+                                  style: TextStyle(fontSize: 11.5)),
+                              icon: Icon(Icons.grid_on_rounded, size: 15),
                             ),
                             ButtonSegment(
-                              value: true,
+                              value: RoofInputMode.gableTwoSlopes,
+                              label: Text('2 Aguas (×2)',
+                                  style: TextStyle(fontSize: 11.5)),
+                              icon: Icon(Icons.roofing_rounded, size: 15),
+                            ),
+                            ButtonSegment(
+                              value: RoofInputMode.directM2,
                               label: Text('m² Directos',
-                                  style: TextStyle(fontSize: 12)),
-                              icon: Icon(Icons.square_foot_rounded, size: 16),
+                                  style: TextStyle(fontSize: 11.5)),
+                              icon: Icon(Icons.square_foot_rounded, size: 15),
                             ),
                           ],
-                          selected: {_roofUseDirectM2},
+                          selected: {_roofInputMode},
                           onSelectionChanged: (s) => setState(() {
-                            final nextDirect = s.first;
-                            if (nextDirect && !_roofUseDirectM2) {
-                              final currentArea =
-                                  _parseNum(_roofWidthCtrl.text) *
-                                      _parseNum(_roofSlopeLengthCtrl.text);
+                            final nextMode = s.first;
+                            if (nextMode == RoofInputMode.directM2 &&
+                                _roofInputMode != RoofInputMode.directM2) {
+                              final factor =
+                                  _roofInputMode == RoofInputMode.gableTwoSlopes
+                                      ? 2.0
+                                      : 1.0;
+                              final currentArea = singleSlopeArea * factor;
                               if (currentArea > 0) {
                                 _roofDirectM2Ctrl.text = _fmtInput(currentArea);
                               }
                             }
-                            _roofUseDirectM2 = nextDirect;
+                            _roofInputMode = nextMode;
                           }),
                         ),
                       ),
@@ -2510,7 +3071,9 @@ class _PosHardwareCalculatorDialogState
                         ),
                         const SizedBox(height: 6),
                         Text(
-                          'Superficie geométrica del techo: ${(_parseNum(_roofWidthCtrl.text) * _parseNum(_roofSlopeLengthCtrl.text)).toQty()} m²',
+                          _roofInputMode == RoofInputMode.gableTwoSlopes
+                              ? 'Superficie 2 aguas (×2 faldones): ${(singleSlopeArea * 2).toQty()} m² (${singleSlopeArea.toQty()} m² c/u)'
+                              : 'Superficie geométrica del techo: ${singleSlopeArea.toQty()} m²',
                           style: TextStyle(
                             fontSize: 12,
                             fontWeight: FontWeight.w700,
@@ -2718,6 +3281,7 @@ class _PosHardwareCalculatorDialogState
             const SizedBox(height: 10),
             _buildComplementsBar(res.complements),
           ],
+          _buildCatalogAdvisorSection(advice),
         ],
       ),
     );
@@ -2725,7 +3289,15 @@ class _PosHardwareCalculatorDialogState
 
   // ── PESTAÑA 3: PINTURA Y MEMBRANA LÍQUIDA ─────────────────────────────────
   Widget _buildPaintTab() {
+    context.watch<CatalogProvider>();
+    final surf = _resolvePaintSurfaceInput();
     final res = _computePaint();
+    final advice = _computeActiveCatalogAdvice();
+    final singleWallArea =
+        _parseNum(_paintWallWidthCtrl.text) * _parseNum(_paintWallHeightCtrl.text);
+    final ceilingCandidateArea =
+        _parseNum(_paintRoomWidthCtrl.text) * _parseNum(_paintRoomLengthCtrl.text);
+
     return SingleChildScrollView(
       padding: const EdgeInsets.fromLTRB(14, 8, 14, 6),
       child: Column(
@@ -2746,27 +3318,40 @@ class _PosHardwareCalculatorDialogState
                       FittedBox(
                         fit: BoxFit.scaleDown,
                         alignment: Alignment.centerLeft,
-                        child: SegmentedButton<bool>(
+                        child: SegmentedButton<PaintSurfaceMode>(
+                          key: const ValueKey('paint_surface_mode_segmented'),
                           style: _tealSegmentedStyle,
                           segments: const [
                             ButtonSegment(
-                              value: false,
-                              label: Text('Ancho × Alto/Largo',
-                                  style: TextStyle(fontSize: 12)),
+                              value: PaintSurfaceMode.singleSurface,
+                              label: Text('1 Pared / Losa',
+                                  style: TextStyle(fontSize: 11.5)),
                             ),
                             ButtonSegment(
-                              value: true,
+                              value: PaintSurfaceMode.roomFourWalls,
+                              label: Text('Pieza (4 Paredes)',
+                                  style: TextStyle(fontSize: 11.5)),
+                            ),
+                            ButtonSegment(
+                              value: PaintSurfaceMode.directM2,
                               label: Text('m² Totales',
-                                  style: TextStyle(fontSize: 12)),
+                                  style: TextStyle(fontSize: 11.5)),
                             ),
                           ],
-                          selected: {_paintUseDirectM2},
-                          onSelectionChanged: (s) =>
-                              setState(() => _paintUseDirectM2 = s.first),
+                          selected: {_paintSurfaceMode},
+                          onSelectionChanged: (s) => setState(() {
+                            final next = s.first;
+                            if (next == PaintSurfaceMode.directM2 &&
+                                _paintSurfaceMode != PaintSurfaceMode.directM2 &&
+                                surf.areaM2 > 0) {
+                              _paintDirectM2Ctrl.text = _fmtInput(surf.areaM2);
+                            }
+                            _paintSurfaceMode = next;
+                          }),
                         ),
                       ),
-                      const SizedBox(height: 12),
-                      if (!_paintUseDirectM2)
+                      const SizedBox(height: 6),
+                      if (_paintSurfaceMode == PaintSurfaceMode.singleSurface) ...[
                         Row(
                           children: [
                             Expanded(
@@ -2793,21 +3378,153 @@ class _PosHardwareCalculatorDialogState
                               ),
                             ),
                           ],
-                        )
-                      else
+                        ),
+                        if (singleWallArea > 0) ...[
+                          const SizedBox(height: 6),
+                          Text(
+                            'Superficie del paño: ${singleWallArea.toQty()} m²',
+                            style: TextStyle(
+                              fontSize: 11.5,
+                              fontWeight: FontWeight.w700,
+                              color: Colors.teal.shade800,
+                            ),
+                          ),
+                        ],
+                      ] else if (_paintSurfaceMode ==
+                          PaintSurfaceMode.roomFourWalls) ...[
+                        Row(
+                          children: [
+                            Expanded(
+                              child: _numField(
+                                fieldKey:
+                                    const ValueKey('paint_room_width_field'),
+                                controller: _paintRoomWidthCtrl,
+                                label: 'Ancho',
+                                suffix: 'm',
+                                marksSkuConfigDirty: false,
+                              ),
+                            ),
+                            const Padding(
+                              padding: EdgeInsets.symmetric(horizontal: 5),
+                              child: Text('×',
+                                  style: TextStyle(
+                                      fontSize: 15,
+                                      fontWeight: FontWeight.bold)),
+                            ),
+                            Expanded(
+                              child: _numField(
+                                fieldKey:
+                                    const ValueKey('paint_room_length_field'),
+                                controller: _paintRoomLengthCtrl,
+                                label: 'Largo',
+                                suffix: 'm',
+                                marksSkuConfigDirty: false,
+                              ),
+                            ),
+                            const Padding(
+                              padding: EdgeInsets.symmetric(horizontal: 5),
+                              child: Text('×',
+                                  style: TextStyle(
+                                      fontSize: 15,
+                                      fontWeight: FontWeight.bold)),
+                            ),
+                            Expanded(
+                              child: _numField(
+                                fieldKey:
+                                    const ValueKey('paint_room_height_field'),
+                                controller: _paintRoomHeightCtrl,
+                                label: 'Alto',
+                                suffix: 'm',
+                                marksSkuConfigDirty: false,
+                              ),
+                            ),
+                          ],
+                        ),
+                        const SizedBox(height: 4),
+                        Wrap(
+                          spacing: 6,
+                          runSpacing: 4,
+                          crossAxisAlignment: WrapCrossAlignment.center,
+                          children: [
+                            ChoiceChip(
+                              key: const ValueKey('paint_room_ceiling_chip'),
+                              label: Text(
+                                '+ Cielorraso (${ceilingCandidateArea > 0 ? "${ceilingCandidateArea.toQty()} m²" : "A×L"})',
+                                style: const TextStyle(fontSize: 11),
+                              ),
+                              selected: _paintIncludeCeiling,
+                              showCheckmark: true,
+                              materialTapTargetSize:
+                                  MaterialTapTargetSize.shrinkWrap,
+                              visualDensity: VisualDensity.compact,
+                              padding: const EdgeInsets.symmetric(
+                                  horizontal: 5, vertical: 0),
+                              selectedColor: AppColors.tealSoft,
+                              checkmarkColor: AppColors.tealDark,
+                              backgroundColor: Colors.white,
+                              side: BorderSide(
+                                color: _paintIncludeCeiling
+                                    ? const Color(0xFF14B8A6)
+                                    : AppColors.borderStrong,
+                              ),
+                              labelStyle: TextStyle(
+                                color: _paintIncludeCeiling
+                                    ? AppColors.tealDark
+                                    : AppColors.textPrimary,
+                                fontWeight: _paintIncludeCeiling
+                                    ? FontWeight.w800
+                                    : FontWeight.w600,
+                              ),
+                              shape: RoundedRectangleBorder(
+                                  borderRadius: BorderRadius.circular(8)),
+                              onSelected: (v) =>
+                                  setState(() => _paintIncludeCeiling = v),
+                            ),
+                            _buildCompactOpeningCounter(
+                              keyPrefix: 'paint_doors',
+                              label: 'Puertas',
+                              count: _paintDoorsCount,
+                              onChanged: (next) =>
+                                  setState(() => _paintDoorsCount = next),
+                            ),
+                            _buildCompactOpeningCounter(
+                              keyPrefix: 'paint_windows',
+                              label: 'Ventanas',
+                              count: _paintWindowsCount,
+                              onChanged: (next) =>
+                                  setState(() => _paintWindowsCount = next),
+                            ),
+                          ],
+                        ),
+                        if (surf.room != null && surf.room!.isValid) ...[
+                          const SizedBox(height: 5),
+                          Text(
+                            '4 paredes (${surf.room!.perimeterM.toQty()}m perím.): ${surf.room!.wallsAreaM2.toQty()} m²'
+                            '${_paintIncludeCeiling ? " + techo ${surf.room!.ceilingAreaM2.toQty()} m²" : ""}'
+                            '${surf.room!.openingsDeductedM2 > 0 ? " − ${surf.room!.openingsDeductedM2.toQty()} m² abert." : ""}'
+                            ' = ${surf.room!.netAreaM2.toQty()} m²',
+                            style: TextStyle(
+                              fontSize: 11.5,
+                              fontWeight: FontWeight.w800,
+                              color: Colors.teal.shade800,
+                            ),
+                          ),
+                        ],
+                      ] else
                         _numField(
+                          fieldKey: const ValueKey('paint_direct_m2_field'),
                           controller: _paintDirectM2Ctrl,
                           label: 'Superficie total (m²)',
                           suffix: 'm²',
                           marksSkuConfigDirty: false,
                         ),
-                      const SizedBox(height: 12),
+                      const SizedBox(height: 5),
                       const Text(
                         'Cantidad de manos:',
                         style: TextStyle(
                             fontSize: 12, fontWeight: FontWeight.w700),
                       ),
-                      const SizedBox(height: 6),
+                      const SizedBox(height: 4),
                       Wrap(
                         spacing: 6,
                         children: [1, 2, 3, 4].map((c) {
@@ -2974,11 +3691,416 @@ class _PosHardwareCalculatorDialogState
             ],
           ),
           if (res.isValid && res.complements.isNotEmpty) ...[
-            const SizedBox(height: 10),
+            const SizedBox(height: 6),
             _buildComplementsBar(res.complements),
           ],
+          _buildCatalogAdvisorSection(advice),
         ],
       ),
+    );
+  }
+
+  Widget _buildCompactOpeningCounter({
+    required String keyPrefix,
+    required String label,
+    required int count,
+    required ValueChanged<int> onChanged,
+  }) {
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+      decoration: BoxDecoration(
+        color: Colors.white,
+        borderRadius: BorderRadius.circular(8),
+        border: Border.all(
+          color: count > 0 ? const Color(0xFF14B8A6) : AppColors.borderStrong,
+        ),
+      ),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Text(
+            '$label:',
+            style: const TextStyle(
+              fontSize: 11,
+              fontWeight: FontWeight.w600,
+              color: Color(0xFF334155),
+            ),
+          ),
+          const SizedBox(width: 4),
+          InkWell(
+            key: ValueKey('${keyPrefix}_dec'),
+            borderRadius: BorderRadius.circular(4),
+            onTap: count > 0 ? () => onChanged(count - 1) : null,
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 1),
+              child: Text(
+                '−',
+                style: TextStyle(
+                  fontSize: 13,
+                  fontWeight: FontWeight.w900,
+                  color: count > 0 ? AppColors.tealDark : Colors.grey.shade400,
+                ),
+              ),
+            ),
+          ),
+          Text(
+            '$count',
+            style: TextStyle(
+              fontSize: 11.5,
+              fontWeight: FontWeight.w800,
+              color: count > 0 ? AppColors.tealDark : const Color(0xFF0F172A),
+            ),
+          ),
+          InkWell(
+            key: ValueKey('${keyPrefix}_inc'),
+            borderRadius: BorderRadius.circular(4),
+            onTap: count < 20 ? () => onChanged(count + 1) : null,
+            child: const Padding(
+              padding: EdgeInsets.symmetric(horizontal: 4, vertical: 1),
+              child: Text(
+                '+',
+                style: TextStyle(
+                  fontSize: 13,
+                  fontWeight: FontWeight.w900,
+                  color: AppColors.tealDark,
+                ),
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  /// Panel compacto debajo de `Complementos sugeridos:` (jamás desplaza la vista superior):
+  /// - Sin producto seleccionado: ofrece hasta 3 chips directos del catálogo real + combo opcional.
+  /// - Con producto seleccionado: alerta descalce de medida y ofrece cambiar en 1 clic a una
+  ///   presentación/largo más conveniente o cargar un combo exacto de 2 envases.
+  Widget _buildCatalogAdvisorSection(HardwareCatalogAdvice advice) {
+    // Escenario B: Sin SKU seleccionado arriba -> sugerencias directas del catálogo
+    if (_selectedProduct == null) {
+      if (advice.topCatalogMatches.isEmpty && advice.betterPaintCombo == null) {
+        return const SizedBox.shrink();
+      }
+      final combo = advice.betterPaintCombo;
+      return Container(
+        key: const ValueKey('f7_advisor_catalog_suggestions'),
+        margin: const EdgeInsets.only(top: 8),
+        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 7),
+        decoration: BoxDecoration(
+          color: const Color(0xFFF0FDFA),
+          borderRadius: BorderRadius.circular(10),
+          border: Border.all(color: const Color(0xFF99F6E4)),
+        ),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Row(
+              children: [
+                const Icon(Icons.auto_awesome_rounded,
+                    size: 17, color: Color(0xFF0F766E)),
+                const SizedBox(width: 6),
+                const Text(
+                  'Opciones en tu catálogo (tocá para cotizar):',
+                  style: TextStyle(
+                    fontSize: 11.5,
+                    fontWeight: FontWeight.w800,
+                    color: Color(0xFF0F766E),
+                  ),
+                ),
+              ],
+            ),
+            const SizedBox(height: 6),
+            Wrap(
+              spacing: 8,
+              runSpacing: 6,
+              children: [
+                ...advice.topCatalogMatches.map((s) {
+                  return InkWell(
+                    key: ValueKey('f7_suggest_sku_${s.product.id}'),
+                    borderRadius: BorderRadius.circular(18),
+                    onTap: () => _selectProduct(s.product),
+                    child: Container(
+                      padding: const EdgeInsets.symmetric(
+                          horizontal: 10, vertical: 5),
+                      decoration: BoxDecoration(
+                        color: Colors.white,
+                        borderRadius: BorderRadius.circular(18),
+                        border: Border.all(
+                          color: s.isBestPrice
+                              ? const Color(0xFF10B981)
+                              : Colors.teal.shade300,
+                          width: s.isBestPrice ? 1.4 : 1.0,
+                        ),
+                      ),
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          if (s.isBestPrice) ...[
+                            const Icon(Icons.stars_rounded,
+                                size: 14, color: Color(0xFF059669)),
+                            const SizedBox(width: 4),
+                          ],
+                          ConstrainedBox(
+                            constraints: const BoxConstraints(maxWidth: 230),
+                            child: Text(
+                              s.product.name,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: const TextStyle(
+                                fontSize: 11.5,
+                                fontWeight: FontWeight.w700,
+                                color: Color(0xFF0F172A),
+                              ),
+                            ),
+                          ),
+                          Text(
+                            ' · ${s.quantitySummaryLabel} · ',
+                            style: const TextStyle(
+                              fontSize: 11,
+                              color: Color(0xFF475569),
+                            ),
+                          ),
+                          Text(
+                            '\$${s.totalPrice.toCurrency()}',
+                            style: const TextStyle(
+                              fontSize: 11.5,
+                              fontWeight: FontWeight.w900,
+                              color: Color(0xFF15803D),
+                            ),
+                          ),
+                          if (!s.hasEnoughStock) ...[
+                            const SizedBox(width: 4),
+                            Tooltip(
+                              message:
+                                  'Stock actual: ${s.product.stock.toQty()}',
+                              child: Icon(Icons.warning_amber_rounded,
+                                  size: 13, color: Colors.amber.shade800),
+                            ),
+                          ],
+                        ],
+                      ),
+                    ),
+                  );
+                }),
+                if (combo != null)
+                  InkWell(
+                    key: const ValueKey('f7_suggest_combo_chip'),
+                    borderRadius: BorderRadius.circular(18),
+                    onTap: () => _handleApplyPaintCombo(combo),
+                    child: Container(
+                      padding: const EdgeInsets.symmetric(
+                          horizontal: 10, vertical: 5),
+                      decoration: BoxDecoration(
+                        color: const Color(0xFFEEF2FF),
+                        borderRadius: BorderRadius.circular(18),
+                        border: Border.all(color: const Color(0xFF818CF8)),
+                      ),
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          const Icon(Icons.layers_rounded,
+                              size: 14, color: Color(0xFF4338CA)),
+                          const SizedBox(width: 5),
+                          Text(
+                            'Combo ${combo.shortFormulaLabel} · \$${combo.totalPrice.toCurrency()}'
+                            '${combo.savingsAmount > 0 ? " (ahorrás \$${combo.savingsAmount.toCurrency()})" : ""} · Cargar ambos',
+                            style: const TextStyle(
+                              fontSize: 11.5,
+                              fontWeight: FontWeight.w800,
+                              color: Color(0xFF3730A3),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+              ],
+            ),
+          ],
+        ),
+      );
+    }
+
+    // Escenario A: Hay SKU seleccionado -> conflicto físico, mejor envase único y/o combo
+    final conflict = advice.skuConflict;
+    final better = advice.betterSingleAlternative;
+    final combo = advice.betterPaintCombo;
+    final surplusHint = advice.excessiveSurplusHint;
+
+    if (conflict == null &&
+        better == null &&
+        combo == null &&
+        surplusHint == null) {
+      return const SizedBox.shrink();
+    }
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        if (conflict != null)
+          Container(
+            key: const ValueKey('f7_advisor_sku_conflict'),
+            margin: const EdgeInsets.only(top: 8),
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+            decoration: BoxDecoration(
+              color: Colors.amber.shade50,
+              borderRadius: BorderRadius.circular(10),
+              border: Border.all(color: Colors.amber.shade300),
+            ),
+            child: Row(
+              children: [
+                Icon(Icons.info_outline_rounded,
+                    size: 17, color: Colors.amber.shade900),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Text(
+                    conflict.warningMessage,
+                    style: TextStyle(
+                      fontSize: 11.5,
+                      fontWeight: FontWeight.w700,
+                      color: Colors.amber.shade900,
+                    ),
+                  ),
+                ),
+                TextButton(
+                  key: const ValueKey('f7_conflict_restore_btn'),
+                  onPressed: _restoreSelectedSkuOriginalConfig,
+                  style: TextButton.styleFrom(
+                    visualDensity: VisualDensity.compact,
+                    padding: const EdgeInsets.symmetric(horizontal: 8),
+                  ),
+                  child: Text(
+                    'Volver a ${conflict.skuOriginalLabel}',
+                    style: const TextStyle(
+                        fontSize: 11.5, fontWeight: FontWeight.w700),
+                  ),
+                ),
+                if (conflict.matchingCatalogSku != null) ...[
+                  const SizedBox(width: 6),
+                  FilledButton.tonal(
+                    key: const ValueKey('f7_conflict_switch_sku_btn'),
+                    onPressed: () =>
+                        _selectProduct(conflict.matchingCatalogSku!.product),
+                    style: FilledButton.styleFrom(
+                      visualDensity: VisualDensity.compact,
+                      padding: const EdgeInsets.symmetric(
+                          horizontal: 10, vertical: 4),
+                    ),
+                    child: Text(
+                      'Cambiar a ${conflict.matchingCatalogSku!.measureChipLabel} (\$${conflict.matchingCatalogSku!.totalPrice.toCurrency()})',
+                      style: const TextStyle(
+                          fontSize: 11.5, fontWeight: FontWeight.w800),
+                    ),
+                  ),
+                ],
+              ],
+            ),
+          ),
+        if (better != null || combo != null)
+          Container(
+            key: const ValueKey('f7_advisor_optimizer_bar'),
+            margin: const EdgeInsets.only(top: 8),
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+            decoration: BoxDecoration(
+              color: const Color(0xFFF0FDF4),
+              borderRadius: BorderRadius.circular(10),
+              border: Border.all(color: const Color(0xFF86EFAC)),
+            ),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                if (better != null)
+                  Row(
+                    children: [
+                      const Icon(Icons.savings_outlined,
+                          size: 17, color: Color(0xFF15803D)),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: Text(
+                          'Conviene llevar: "${better.product.name}" (${better.quantitySummaryLabel} · \$${better.totalPrice.toCurrency()}'
+                          '${better.savingsAmount > 0 ? " · ahorrás \$${better.savingsAmount.toCurrency()}" : ""})',
+                          style: const TextStyle(
+                            fontSize: 11.5,
+                            fontWeight: FontWeight.w800,
+                            color: Color(0xFF14532D),
+                          ),
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      FilledButton.icon(
+                        key: const ValueKey('f7_optimizer_switch_single_btn'),
+                        onPressed: () => _selectProduct(better.product),
+                        style: FilledButton.styleFrom(
+                          backgroundColor: const Color(0xFF15803D),
+                          visualDensity: VisualDensity.compact,
+                          padding: const EdgeInsets.symmetric(
+                              horizontal: 10, vertical: 4),
+                        ),
+                        icon: const Icon(Icons.swap_horiz_rounded, size: 15),
+                        label: Text(
+                          'Cambiar a ${better.measureChipLabel}',
+                          style: const TextStyle(
+                              fontSize: 11.5, fontWeight: FontWeight.w800),
+                        ),
+                      ),
+                    ],
+                  ),
+                if (better != null && combo != null) const SizedBox(height: 5),
+                if (combo != null)
+                  Row(
+                    children: [
+                      const Icon(Icons.layers_rounded,
+                          size: 17, color: Color(0xFF4338CA)),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: Text(
+                          'Combo exacto (${combo.shortFormulaLabel}): \$${combo.totalPrice.toCurrency()}'
+                          '${combo.savingsAmount > 0 ? " · ahorrás \$${combo.savingsAmount.toCurrency()}" : ""}',
+                          style: const TextStyle(
+                            fontSize: 11.5,
+                            fontWeight: FontWeight.w800,
+                            color: Color(0xFF312E81),
+                          ),
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      OutlinedButton.icon(
+                        key: const ValueKey('f7_optimizer_apply_combo_btn'),
+                        onPressed: () => _handleApplyPaintCombo(combo),
+                        style: OutlinedButton.styleFrom(
+                          foregroundColor: const Color(0xFF4338CA),
+                          side: const BorderSide(color: Color(0xFF6366F1)),
+                          visualDensity: VisualDensity.compact,
+                          padding: const EdgeInsets.symmetric(
+                              horizontal: 10, vertical: 4),
+                        ),
+                        icon: const Icon(Icons.playlist_add_check_rounded,
+                            size: 16),
+                        label: Text(
+                          'Cargar ambos (${combo.shortFormulaLabel})',
+                          style: const TextStyle(
+                              fontSize: 11.5, fontWeight: FontWeight.w800),
+                        ),
+                      ),
+                    ],
+                  ),
+              ],
+            ),
+          )
+        else if (surplusHint != null)
+          Padding(
+            padding: const EdgeInsets.only(top: 6, left: 4),
+            child: Text(
+              'ℹ️ $surplusHint',
+              style: const TextStyle(
+                fontSize: 11,
+                fontWeight: FontWeight.w600,
+                color: Color(0xFF475569),
+              ),
+            ),
+          ),
+      ],
     );
   }
 
@@ -3251,16 +4373,7 @@ class _PosHardwareCalculatorDialogState
               runSpacing: 8,
               children: [
                 TextButton.icon(
-                  onPressed: () async {
-                    if (_skuConfigDirty &&
-                        _selectedProduct != null &&
-                        summary.isValid &&
-                        (_selectedProductInitialTab == null ||
-                            _activeTab == _selectedProductInitialTab)) {
-                      await _persistSelectedProductConfigIfNeeded();
-                    }
-                    if (mounted) Navigator.of(context).pop();
-                  },
+                  onPressed: () => Navigator.of(context).pop(),
                   style: TextButton.styleFrom(
                     foregroundColor: AppColors.textSecondary,
                     shape: RoundedRectangleBorder(

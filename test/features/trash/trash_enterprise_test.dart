@@ -13,6 +13,7 @@ import 'package:frontend_desktop/features/reports/presentation/providers/invento
 import 'package:frontend_desktop/features/reports/presentation/providers/reports_provider.dart';
 import 'package:frontend_desktop/features/settings/domain/entities/business_settings.dart';
 import 'package:frontend_desktop/features/settings/presentation/providers/settings_provider.dart';
+import 'package:frontend_desktop/features/suppliers/providers/supplier_provider.dart';
 import 'package:frontend_desktop/features/trash/presentation/screens/trash_screen.dart';
 import 'package:frontend_desktop/features/trash/providers/trash_provider.dart';
 
@@ -95,6 +96,8 @@ class _SpyInventoryAlertsProvider extends ChangeNotifier
 class _SpyCatalogProvider extends ChangeNotifier implements CatalogProvider {
   int loadProductsCalls = 0;
   int loadMetadataCalls = 0;
+  int loadBrandsCalls = 0;
+  int loadRubrosCalls = 0;
 
   @override
   Future<void> loadProducts({
@@ -113,10 +116,26 @@ class _SpyCatalogProvider extends ChangeNotifier implements CatalogProvider {
   }
 
   @override
-  Future<void> loadBrands() async {}
+  Future<void> loadBrands() async {
+    loadBrandsCalls++;
+  }
 
   @override
-  Future<void> loadRubros() async {}
+  Future<void> loadRubros() async {
+    loadRubrosCalls++;
+  }
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
+}
+
+class _SpySupplierProvider extends ChangeNotifier implements SupplierProvider {
+  int fetchSuppliersCalls = 0;
+
+  @override
+  Future<void> fetchSuppliers({String? search}) async {
+    fetchSuppliersCalls++;
+  }
 
   @override
   dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
@@ -290,6 +309,12 @@ void main() {
         if (request.url.path.endsWith('/trash/categories')) {
           return http.Response('{"message":"Modelo no soportado"}', 404);
         }
+        if (request.url.path.endsWith('/trash/restore-all')) {
+          return http.Response(
+            '{"message":"The route api/trash/restore-all could not be found."}',
+            404,
+          );
+        }
         return http.Response('{}', 404);
       });
 
@@ -304,6 +329,17 @@ void main() {
         provider.errorMessage,
         contains('actualización del Servidor Principal a v2.2.1'),
       );
+
+      await expectLater(
+        () => provider.restoreAll(),
+        throwsA(
+          predicate(
+            (e) => e
+                .toString()
+                .contains('actualización del Servidor Principal a v2.2.1'),
+          ),
+        ),
+      );
     });
   });
 
@@ -313,6 +349,7 @@ void main() {
       addTearDown(() => tester.binding.setSurfaceSize(null));
 
       final spyCatalog = _SpyCatalogProvider();
+      final spySuppliers = _SpySupplierProvider();
       final spyAlerts = _SpyInventoryAlertsProvider();
       final spyReports = _SpyReportsProvider();
 
@@ -373,6 +410,7 @@ void main() {
             ChangeNotifierProvider<InventoryAlertsProvider>.value(
                 value: spyAlerts),
             ChangeNotifierProvider<CatalogProvider>.value(value: spyCatalog),
+            ChangeNotifierProvider<SupplierProvider>.value(value: spySuppliers),
             ChangeNotifierProvider<ReportsProvider>.value(value: spyReports),
             ChangeNotifierProvider<TrashProvider>.value(value: trashProvider),
           ],
@@ -417,6 +455,10 @@ void main() {
         findsOneWidget,
       );
       expect(spyCatalog.loadProductsCalls, greaterThanOrEqualTo(1));
+      expect(spyCatalog.loadMetadataCalls, greaterThanOrEqualTo(1));
+      expect(spyCatalog.loadBrandsCalls, greaterThanOrEqualTo(1));
+      expect(spyCatalog.loadRubrosCalls, greaterThanOrEqualTo(1));
+      expect(spySuppliers.fetchSuppliersCalls, greaterThanOrEqualTo(1));
       expect(spyAlerts.fetchAlertsCalls, greaterThanOrEqualTo(1));
       expect(spyReports.clearCachedDataCalls, greaterThanOrEqualTo(1));
 

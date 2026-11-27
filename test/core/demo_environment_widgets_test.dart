@@ -360,9 +360,10 @@ void main() {
     tester.view.devicePixelRatio = 1.0;
     addTearDown(tester.view.resetPhysicalSize);
 
+    final now = DateTime.now();
     final repo = _FakeSettingsRepository();
     repo.currentSettings = repo.currentSettings.copyWith(
-      licenseExpiresAt: DateTime.now().add(const Duration(days: 30, hours: 2)),
+      licenseExpiresAt: DateTime(now.year, now.month, now.day + 30, 12),
     );
     final provider = _buildProvider(repo);
     await provider.loadSettings();
