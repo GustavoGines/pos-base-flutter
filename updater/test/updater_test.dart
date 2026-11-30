@@ -352,33 +352,50 @@ void main() {
     });
 
     test(
-        'inyecta variables faltantes o comentadas sin tocar credenciales existentes',
+        'inyecta variables faltantes y promueve defaults legados de v1.8.5 sin tocar credenciales existentes',
         () {
       final envFile = File(p.join(tempDir.path, '.env'))
         ..writeAsStringSync([
           'APP_NAME=MiComercio',
           'APP_KEY=base64:existente123',
+          'APP_LOCALE=en',
           'DB_DATABASE=pos_cliente',
+          'BROADCAST_CONNECTION=log',
+          'LICENSE_SERVER_URL=http://pos-license-server.test',
           '# REVERB_HOST=127.0.0.1',
-          'QUEUE_CONNECTION=database',
+          'QUEUE_CONNECTION=sync',
         ].join('\n'));
 
       final log = OtaLogger(tempDir.path);
-      final addedCount = ensureBackendEnvVariables(
+      final changesCount = ensureBackendEnvVariables(
         targetDir: tempDir.path,
         log: log,
       );
 
-      // Faltaban 7 de las 8 variables (QUEUE_CONNECTION ya estaba activa, REVERB_HOST estaba comentada)
-      expect(addedCount, equals(7));
+      // 4 promociones en línea (APP_LOCALE, BROADCAST_CONNECTION, QUEUE_CONNECTION, LICENSE_SERVER_URL)
+      // + 11 claves faltantes (REVERB_* x6, VITE_REVERB_* x4, RESCUE_MIGRATE_SECRET) = 15 ajustes
+      expect(changesCount, equals(15));
 
       final updatedContent = envFile.readAsStringSync();
       expect(updatedContent, contains('APP_KEY=base64:existente123'));
       expect(updatedContent, contains('DB_DATABASE=pos_cliente'));
+      expect(updatedContent, contains('APP_LOCALE=es'));
       expect(updatedContent, contains('BROADCAST_CONNECTION=reverb'));
+      expect(updatedContent, contains('QUEUE_CONNECTION=database'));
+      expect(
+        updatedContent,
+        contains(
+          'LICENSE_SERVER_URL=https://pos-license-server-2jma.onrender.com',
+        ),
+      );
       expect(updatedContent, contains('\nREVERB_HOST=127.0.0.1'));
+      expect(updatedContent, contains('\nVITE_REVERB_APP_KEY="\${REVERB_APP_KEY}"'));
+      expect(
+        updatedContent,
+        contains('\nRESCUE_MIGRATE_SECRET=pos-rescue-2026-GGLabs'),
+      );
 
-      // Segunda ejecución debe ser 100% idempotente (0 agregadas)
+      // Segunda ejecución debe ser 100% idempotente (0 ajustes)
       final secondRunCount = ensureBackendEnvVariables(
         targetDir: tempDir.path,
         log: log,

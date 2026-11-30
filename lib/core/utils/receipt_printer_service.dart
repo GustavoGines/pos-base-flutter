@@ -843,10 +843,7 @@ class ReceiptPrinterService {
       final recName = (invoice['receiver_name']?.toString().trim().isNotEmpty == true)
           ? invoice['receiver_name'].toString()
           : (customerName?.trim().isNotEmpty == true ? customerName! : 'CONSUMIDOR FINAL');
-      final rawRecDoc = (invoice['doc_number']?.toString().trim().isNotEmpty == true)
-          ? invoice['doc_number'].toString()
-          : (customerDoc?.trim().isNotEmpty == true ? customerDoc! : '---');
-      final recDoc = _formatCuit(rawRecDoc);
+      final recDoc = _resolveFiscalDoc(invoice, customerDoc);
       final recCond = _formatReceiverTaxCondition(invoice['receiver_tax_condition']?.toString(), letter);
       final recAddress = (invoice['receiver_address']?.toString() ?? customerAddress ?? '').trim();
       bytes += generator.text('CLIENTE: ${_cleanText(recName).toUpperCase()}', styles: const PosStyles(align: PosAlign.left));
@@ -1429,10 +1426,7 @@ class ReceiptPrinterService {
       final recName = (invoice['receiver_name']?.toString().trim().isNotEmpty == true)
           ? invoice['receiver_name'].toString()
           : (customerName?.trim().isNotEmpty == true ? customerName! : 'CONSUMIDOR FINAL');
-      final rawRecDoc = (invoice['doc_number']?.toString().trim().isNotEmpty == true)
-          ? invoice['doc_number'].toString()
-          : (customerDoc?.trim().isNotEmpty == true ? customerDoc! : '---');
-      final recDoc = _formatCuit(rawRecDoc);
+      final recDoc = _resolveFiscalDoc(invoice, customerDoc);
       final recCond = _formatReceiverTaxCondition(invoice['receiver_tax_condition']?.toString(), letter);
       final recAddress = (invoice['receiver_address']?.toString() ?? customerAddress ?? '').trim();
       bytes += generator.text('CLIENTE: ${_cleanText(recName).toUpperCase()}', styles: const PosStyles(align: PosAlign.left));
@@ -2870,6 +2864,22 @@ class ReceiptPrinterService {
       return '${digits.substring(0, 2)}-${digits.substring(2, 10)}-${digits.substring(10)}';
     }
     return _cleanText(raw.trim());
+  }
+
+  /// Resuelve el documento fiscal imprimible filtrando Consumidor Final sin DNI (`DocTipo 99` / `'0'`).
+  String _resolveFiscalDoc(Map<String, dynamic> invoice, String? customerDoc) {
+    final docType = int.tryParse(invoice['doc_type']?.toString() ?? '') ?? 0;
+    if (docType == 99) return '---';
+    for (final candidate in [invoice['doc_number']?.toString(), customerDoc]) {
+      final clean = (candidate ?? '').trim();
+      if (clean.isNotEmpty &&
+          clean.toLowerCase() != 'null' &&
+          clean != '0' &&
+          clean != '---') {
+        return _formatCuit(clean);
+      }
+    }
+    return '---';
   }
 
   List<int> _labelValue(Generator gen, String label, String value) {

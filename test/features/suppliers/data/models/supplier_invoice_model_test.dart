@@ -123,5 +123,31 @@ void main() {
       expect(updated.nonTaxedAmount, 0.0);
       expect(original.voucherLetter, 'B');
     });
+
+    test('fromJson, toJson and copyWith round-trip freight proration and external freight', () {
+      final model = SupplierInvoiceModel.fromJson({
+        'id': 88,
+        'supplier_id': 4,
+        'amount': 52000.0,
+        'freight_amount': 2000.0,
+        'prorate_freight': true,
+        'freight_proration_mode': 'by_quantity',
+        'external_freight_amount': 3500.0,
+      });
+
+      expect(model.freightAmount, 2000.0);
+      expect(model.prorateFreight, isTrue);
+      expect(model.freightProrationMode, 'by_quantity');
+      expect(model.externalFreightAmount, 3500.0);
+
+      final json = model.toJson();
+      expect(json['prorate_freight'], isTrue);
+      expect(json['freight_proration_mode'], 'by_quantity');
+      expect(json['external_freight_amount'], 3500.0);
+
+      final copied = model.copyWith(prorateFreight: false, externalFreightAmount: 0.0);
+      expect(copied.prorateFreight, isFalse);
+      expect(copied.externalFreightAmount, 0.0);
+    });
   });
 }

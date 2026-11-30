@@ -72,6 +72,19 @@ class A4SplitPdfService {
     return null;
   }
 
+  static String? _firstValidDoc(List<dynamic> candidates) {
+    for (final c in candidates) {
+      final s = c?.toString().trim() ?? '';
+      if (s.isNotEmpty &&
+          s.toLowerCase() != 'null' &&
+          s != '0' &&
+          s != '---') {
+        return s;
+      }
+    }
+    return null;
+  }
+
   /// Genera un documento A4/Letter donde la mitad superior es el Comprobante de Venta
   /// y la mitad inferior es la Orden de Retiro / Remito (si <= 5 ítems),
   /// o páginas completas MultiPage si supera los 5 ítems.
@@ -435,11 +448,16 @@ class A4SplitPdfService {
         : rawSaleId.padLeft(8, '0');
 
     final customerMap = sale['customer'] as Map<String, dynamic>?;
-    final rawDocNumber = _firstNonEmpty([
-      if (isFiscal) invoice['doc_number'],
-      customerMap?['document_number'],
-      customerMap?['tax_id'],
-    ]);
+    final resolvedDocType = isFiscal
+        ? (int.tryParse(invoice['doc_type']?.toString() ?? '') ?? 0)
+        : (int.tryParse(customerMap?['document_type']?.toString() ?? '') ?? 0);
+    final rawDocNumber = resolvedDocType == 99
+        ? null
+        : _firstValidDoc([
+            if (isFiscal) invoice['doc_number'],
+            customerMap?['document_number'],
+            customerMap?['tax_id'],
+          ]);
     final docNumber =
         rawDocNumber != null ? _formatCuit(rawDocNumber) : '---';
 
@@ -1248,7 +1266,7 @@ class A4SplitPdfService {
           sale['customer_name'],
         ]) ??
         'Consumidor Final';
-    final rawCustomerDoc = _firstNonEmpty([
+    final rawCustomerDoc = _firstValidDoc([
       customerMap?['document_number'],
       customerMap?['tax_id'],
     ]);

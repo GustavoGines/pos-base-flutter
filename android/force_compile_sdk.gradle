@@ -10,6 +10,41 @@ subprojects {
                     }
                 }
             }
+
+            // Parche Android 14+ (API 34+) para flutter_pos_printer_platform_image_3:
+            // Corrige Context.RECEIVER_NOT_EXPORTED en USBPrinterService y guardas lateinit
+            // en FlutterPosPrinterPlatformPlugin.onDetachedFromActivity() (local + GitHub Actions CI).
+            if (project.name == "flutter_pos_printer_platform_image_3") {
+                def patchSrcDir = rootProject.file("patches/flutter_pos_printer_platform")
+                if (patchSrcDir.exists()) {
+                    def mergedKotlinDir = new File(project.buildDir, "patched-kotlin-src")
+                    def syncPatchedSources = {
+                        project.delete(mergedKotlinDir)
+                        mergedKotlinDir.mkdirs()
+                        project.copy {
+                            from project.file("src/main/kotlin")
+                            into mergedKotlinDir
+                        }
+                        project.copy {
+                            from patchSrcDir
+                            into mergedKotlinDir
+                        }
+                    }
+                    syncPatchedSources()
+                    project.android.sourceSets.main.java.setSrcDirs([mergedKotlinDir])
+                    def kotlinExt = project.extensions.findByName("kotlin")
+                    if (kotlinExt != null && kotlinExt.hasProperty("sourceSets")) {
+                        kotlinExt.sourceSets.getByName("main").kotlin.setSrcDirs([mergedKotlinDir])
+                    }
+                    project.tasks.matching {
+                        it.name == "preBuild" || (it.name.startsWith("compile") && it.name.endsWith("Kotlin"))
+                    }.configureEach { task ->
+                        task.doFirst {
+                            syncPatchedSources()
+                        }
+                    }
+                }
+            }
         }
         project.tasks.matching { it.name.startsWith("compile") && it.name.endsWith("Kotlin") }.configureEach { task ->
             try {

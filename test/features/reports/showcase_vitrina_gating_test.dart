@@ -323,26 +323,70 @@ PosProvider _buildPosProvider() {
   );
 }
 
-ReportsProvider _buildReportsProvider() {
+ReportsProvider _buildReportsProvider({bool expensesIncluded = false}) {
   final client = MockClient((req) async {
     if (req.url.path.contains('/reports/monthly-balance')) {
+      if (expensesIncluded) {
+        return http.Response(
+          jsonEncode({
+            'expenses_included': true,
+            'months': [
+              {
+                'period': '2026-11',
+                'label': 'Nov 2026',
+                'total_revenue': 85000,
+                'total_cost': 60000,
+                'gross_profit': 25000,
+                'total_expenses': 10000,
+                'total_outflows': 70000,
+                'total_profit': 15000,
+                'gross_margin_pct': 29.4,
+                'margin_pct': 17.6,
+              },
+            ],
+            'totals': {
+              'total_revenue': 85000,
+              'total_cost': 60000,
+              'gross_profit': 25000,
+              'total_expenses': 10000,
+              'total_outflows': 70000,
+              'total_profit': 15000,
+              'avg_gross_margin_pct': 29.4,
+              'avg_margin_pct': 17.6,
+              'expenses_included': true,
+            },
+          }),
+          200,
+          headers: {'content-type': 'application/json'},
+        );
+      }
       return http.Response(
         jsonEncode({
+          'expenses_included': false,
           'months': [
             {
               'period': '2026-11',
               'label': 'Nov 2026',
               'total_revenue': 85000,
               'total_cost': 60000,
+              'gross_profit': 25000,
+              'total_expenses': 0,
+              'total_outflows': 60000,
               'total_profit': 25000,
+              'gross_margin_pct': 29.4,
               'margin_pct': 29.4,
             },
           ],
           'totals': {
             'total_revenue': 85000,
             'total_cost': 60000,
+            'gross_profit': 25000,
+            'total_expenses': 0,
+            'total_outflows': 60000,
             'total_profit': 25000,
+            'avg_gross_margin_pct': 29.4,
             'avg_margin_pct': 29.4,
+            'expenses_included': false,
           },
         }),
         200,
@@ -513,11 +557,26 @@ void main() {
         await tester.tap(find.text('Cerrar'));
         await tester.pumpAndSettle();
 
-        // Pestaña Balance Mensual habilitada en Básico con nota sutil de Gastos PRO
+        // Pestaña Balance Mensual habilitada en Básico con tarjeta Resultado Neto bloqueada GASTOS PRO (sin barra amarilla fantasma abajo)
         await tester.tap(find.text('Balance Mensual'));
         await tester.pumpAndSettle();
         expect(find.byType(PremiumShowcaseCard), findsNothing);
-        expect(find.byKey(const ValueKey('monthly_balance_expenses_pro_hint')), findsOneWidget);
+        expect(
+          find.byKey(const ValueKey('monthly_balance_expenses_pro_hint')),
+          findsNothing,
+        );
+        expect(find.text('Costo de Mercadería'), findsOneWidget);
+        expect(find.text('Ganancia Bruta Real'), findsOneWidget);
+        final lockedNetCard =
+            find.byKey(const ValueKey('monthly_balance_net_profit_locked_card'));
+        expect(lockedNetCard, findsOneWidget);
+        await tester.ensureVisible(lockedNetCard);
+        await tester.pumpAndSettle();
+        await tester.tap(lockedNetCard);
+        await tester.pumpAndSettle();
+        expect(find.byType(PlanUpgradeDialog), findsOneWidget);
+        await tester.tap(find.text('Cerrar'));
+        await tester.pumpAndSettle();
 
         // Análisis de Gastos muestra vitrina PremiumShowcaseCard
         await tester.tap(find.text('Análisis de Gastos'));
@@ -527,6 +586,64 @@ void main() {
         expect(tester.takeException(), isNull);
       }
       await tester.binding.setSurfaceSize(null);
+    });
+
+    testWidgets(
+        '2b. ReportsScreen en Plan Premium muestra Egresos Totales (Mercadería + Gastos) y Resultado Neto desbloqueado en Balance Mensual',
+        (tester) async {
+      await tester.binding.setSurfaceSize(const Size(1366, 768));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+
+      final settingsProv = _FakeSettingsProvider(
+        const BusinessSettings(
+          licensePlanType: 'premium',
+          features: FeatureFlags(
+            advancedReports: true,
+            expenses: true,
+            currentAccounts: true,
+            multiRubro: true,
+          ),
+        ),
+      );
+      final reportsProv = _buildReportsProvider(expensesIncluded: true);
+
+      await tester.pumpWidget(
+        MultiProvider(
+          providers: [
+            ChangeNotifierProvider<SettingsProvider>.value(value: settingsProv),
+            ChangeNotifierProvider<ReportsProvider>.value(value: reportsProv),
+            ChangeNotifierProvider<CheckProvider>.value(value: _FakeCheckProvider()),
+            ChangeNotifierProvider<InventoryAlertsProvider>.value(
+              value: _FakeInventoryAlertsProvider(),
+            ),
+            ChangeNotifierProvider<LocalTerminalProvider>.value(
+              value: LocalTerminalProvider(),
+            ),
+            ChangeNotifierProvider<AuthProvider>.value(value: _FakeAuthProvider()),
+          ],
+          child: const MaterialApp(home: ReportsScreen()),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.text('Balance Mensual'));
+      await tester.pumpAndSettle();
+
+      expect(
+        find.byKey(const ValueKey('monthly_balance_net_profit_locked_card')),
+        findsNothing,
+      );
+      expect(
+        find.byKey(const ValueKey('monthly_balance_expenses_pro_hint')),
+        findsNothing,
+      );
+      expect(find.text('Egresos Totales'), findsOneWidget);
+      expect(find.text('\$70.000'), findsOneWidget);
+      expect(find.text('Ganancia Bruta Real'), findsOneWidget);
+      expect(find.text('\$25.000'), findsWidgets);
+      expect(find.text('Resultado Neto'), findsWidgets);
+      expect(find.text('\$15.000'), findsWidgets);
+      expect(tester.takeException(), isNull);
     });
 
     testWidgets('3. VatManagementTab en Básico RI habilita Libro IVA Ventas + Excel/PDF contador, dejando Libro IVA Digital (PREMIUM) y Posición/Compras en vitrina', (tester) async {

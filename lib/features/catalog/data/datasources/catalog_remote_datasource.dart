@@ -60,6 +60,7 @@ abstract class CatalogRemoteDataSource {
     String filename, {
     int? defaultSupplierId,
     double? defaultMarginPercent,
+    double? freightPercent,
   });
   Future<void> deleteProduct(int id);
   Future<Map<String, dynamic>> bulkDeleteProducts(List<int> ids);
@@ -1206,6 +1207,7 @@ class CatalogRemoteDataSourceImpl implements CatalogRemoteDataSource {
     String filename, {
     int? defaultSupplierId,
     double? defaultMarginPercent,
+    double? freightPercent,
   }) async {
     try {
       final request = http.MultipartRequest(
@@ -1230,6 +1232,9 @@ class CatalogRemoteDataSourceImpl implements CatalogRemoteDataSource {
       if (defaultMarginPercent != null) {
         request.fields['default_margin_percent'] =
             defaultMarginPercent.toString();
+      }
+      if (freightPercent != null && freightPercent > 0) {
+        request.fields['freight_percent'] = freightPercent.toString();
       }
 
       request.headers['Accept'] = 'application/json';

@@ -771,9 +771,9 @@ int pruneDeletedFilesAndSaveManifest({
 }
 
 /// Garantiza de forma idempotente que el archivo `.env` de un cliente que
-/// actualiza por OTA desde `v1.4.4` o `v1.8.5` tenga definidas las variables críticas de
-/// colas y WebSockets Reverb introducidas en `v2.1.0+`, sin alterar ninguna
-/// variable existente del comercio (`DB_*`, `APP_KEY`, etc.).
+/// actualiza por OTA desde `v1.4.4` o `v1.8.5` tenga definidas y promovidas las
+/// variables críticas de colas, idioma, licencia y WebSockets Reverb de `v2.2.1+`,
+/// sin alterar jamás credenciales propias del comercio (`DB_*`, `APP_KEY`, `APP_URL`).
 int ensureBackendEnvVariables({
   required String targetDir,
   required OtaLogger log,
@@ -784,8 +784,56 @@ int ensureBackendEnvVariables({
   }
 
   try {
-    final content = envFile.readAsStringSync();
+    var content = envFile.readAsStringSync();
+    int changesCount = 0;
+    final updatedKeys = <String>[];
+
+    // 1. Promover valores legados por defecto de v1.8.5 (sin tocar configuraciones personalizadas)
+    const legacyPromotions = <String, Map<String, String>>{
+      'BROADCAST_CONNECTION': {
+        'log': 'reverb',
+        'null': 'reverb',
+      },
+      'QUEUE_CONNECTION': {
+        'sync': 'database',
+      },
+      'APP_LOCALE': {
+        'en': 'es',
+      },
+      'LICENSE_SERVER_URL': {
+        'http://pos-license-server.test':
+            'https://pos-license-server-2jma.onrender.com',
+      },
+      'RESCUE_MIGRATE_SECRET': {
+        'your-secret-token-here': 'pos-rescue-2026-GGLabs',
+      },
+    };
+
+    for (final promo in legacyPromotions.entries) {
+      final key = promo.key;
+      for (final rule in promo.value.entries) {
+        final oldVal = rule.key;
+        final newVal = rule.value;
+        final escapedKey = RegExp.escape(key);
+        final escapedOld = RegExp.escape(oldVal);
+        final lineRegex = RegExp(
+          '^(\\s*$escapedKey\\s*=\\s*)(?:"$escapedOld"|\'$escapedOld\'|$escapedOld)\\s*\$',
+          multiLine: true,
+        );
+        if (lineRegex.hasMatch(content)) {
+          content = content.replaceAllMapped(
+            lineRegex,
+            (m) => '${m.group(1)}$newVal',
+          );
+          changesCount++;
+          updatedKeys.add('$key->$newVal');
+        }
+      }
+    }
+
+    // 2. Inyectar claves requeridas si están ausentes o comentadas (paridad exacta con actualizar_env.php)
     const requiredDefaults = <String, String>{
+      'APP_LOCALE': 'es',
       'QUEUE_CONNECTION': 'database',
       'BROADCAST_CONNECTION': 'reverb',
       'REVERB_APP_ID': '110434',
@@ -794,37 +842,47 @@ int ensureBackendEnvVariables({
       'REVERB_HOST': '127.0.0.1',
       'REVERB_PORT': '8080',
       'REVERB_SCHEME': 'http',
+      'VITE_REVERB_APP_KEY': r'"${REVERB_APP_KEY}"',
+      'VITE_REVERB_HOST': r'"${REVERB_HOST}"',
+      'VITE_REVERB_PORT': r'"${REVERB_PORT}"',
+      'VITE_REVERB_SCHEME': r'"${REVERB_SCHEME}"',
+      'LICENSE_SERVER_URL': 'https://pos-license-server-2jma.onrender.com',
+      'RESCUE_MIGRATE_SECRET': 'pos-rescue-2026-GGLabs',
     };
 
     final missingLines = <String>[];
 
     for (final entry in requiredDefaults.entries) {
       final key = entry.key;
-      // Verifica si la variable existe descomentada al inicio de alguna línea
       final regex = RegExp(
         r'^\s*' + RegExp.escape(key) + r'\s*=',
         multiLine: true,
       );
       if (!regex.hasMatch(content)) {
         missingLines.add('${entry.key}=${entry.value}');
+        changesCount++;
+        updatedKeys.add(key);
       }
     }
 
-    if (missingLines.isEmpty) {
+    if (changesCount == 0) {
       return 0;
     }
 
-    final separator = content.endsWith('\n') ? '' : '\n';
-    final block = [
-      '$separator# Variables agregadas automáticamente por OTA Updater',
-      ...missingLines,
-      '',
-    ].join('\n');
+    if (missingLines.isNotEmpty) {
+      final separator = content.endsWith('\n') ? '' : '\n';
+      content = [
+        '$content$separator# Variables agregadas automáticamente por OTA Updater',
+        ...missingLines,
+        '',
+      ].join('\n');
+    }
 
-    envFile.writeAsStringSync(block, mode: FileMode.append);
+    envFile.writeAsStringSync(content, mode: FileMode.write);
     log.log(
-        'Saneamiento .env: ${missingLines.length} variable(s) nueva(s) agregada(s) (${missingLines.map((l) => l.split('=').first).join(', ')}).');
-    return missingLines.length;
+      'Saneamiento .env: $changesCount ajuste(s) aplicado(s) (${updatedKeys.join(', ')}).',
+    );
+    return changesCount;
   } catch (e) {
     log.log('Advertencia verificando variables de .env: $e');
     return 0;

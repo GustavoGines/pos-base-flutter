@@ -562,7 +562,17 @@ class _ExpenseAnalysisTabState extends State<ExpenseAnalysisTab> {
                         leading: Container(
                           padding: const EdgeInsets.all(8),
                           decoration: BoxDecoration(color: color.withValues(alpha: 0.1), shape: BoxShape.circle),
-                          child: Icon(Icons.category, color: color, size: 18),
+                          child: Icon(
+                            categoryName == 'Flete / Transporte (Mercadería)'
+                                ? Icons.local_shipping_rounded
+                                : (categoryName == 'Pago a Proveedor'
+                                    ? Icons.inventory_2_outlined
+                                    : (categoryName == 'Retiro de Caja'
+                                        ? Icons.money_off_csred_outlined
+                                        : Icons.category)),
+                            color: color,
+                            size: 18,
+                          ),
                         ),
                         title: Row(
                           children: [
@@ -691,7 +701,7 @@ class _ExpenseAnalysisTabState extends State<ExpenseAnalysisTab> {
                 const SizedBox(width: 8),
                 Flexible(
                   child: Text(
-                    'Incluir Pagos a Proveedores',
+                    'Incluir Proveedores y Fletes',
                     style: TextStyle(
                       fontSize: 13,
                       fontWeight: FontWeight.w600,

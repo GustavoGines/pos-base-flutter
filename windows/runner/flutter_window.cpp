@@ -1,8 +1,43 @@
 #include "flutter_window.h"
 
+#ifdef _DEBUG
+#include <commctrl.h>
+#pragma comment(lib, "comctl32.lib")
+#ifndef WM_GETOBJECT
+#define WM_GETOBJECT 0x003D
+#endif
+#endif
+
 #include <optional>
 
 #include "flutter/generated_plugin_registrant.h"
+
+#ifdef _DEBUG
+namespace {
+
+constexpr UINT_PTR kDebugSuppressUiaSubclassId = 1;
+
+// En modo Debug, Windows 11 y herramientas en segundo plano envian WM_GETOBJECT
+// tanto al HWND contenedor como directamente al HWND hijo (FlutterView), lo que
+// activa AccessibilityBridgeWindows e inunda stderr con errores conocidos del
+// motor C++ de Flutter (accessibility_bridge.cc(114) Failed to update ui::AXTree).
+// Se limita estrictamente a _DEBUG para preservar al 100% UI Automation en
+// Release (auto-invocacion del teclado tactil TabTip en monitores touch POS, etc.).
+LRESULT CALLBACK DebugSuppressUiaSubclassProc(
+    HWND hwnd,
+    UINT message,
+    WPARAM wparam,
+    LPARAM lparam,
+    UINT_PTR /*uIdSubclass*/,
+    DWORD_PTR /*dwRefData*/) noexcept {
+  if (message == WM_GETOBJECT) {
+    return 0;
+  }
+  return ::DefSubclassProc(hwnd, message, wparam, lparam);
+}
+
+}  // namespace
+#endif
 
 FlutterWindow::FlutterWindow(const flutter::DartProject& project)
     : project_(project) {}
@@ -25,7 +60,14 @@ bool FlutterWindow::OnCreate() {
     return false;
   }
   RegisterPlugins(flutter_controller_->engine());
-  SetChildContent(flutter_controller_->view()->GetNativeWindow());
+  HWND child_hwnd = flutter_controller_->view()->GetNativeWindow();
+  SetChildContent(child_hwnd);
+#ifdef _DEBUG
+  if (child_hwnd != nullptr) {
+    ::SetWindowSubclass(child_hwnd, &DebugSuppressUiaSubclassProc,
+                        kDebugSuppressUiaSubclassId, 0);
+  }
+#endif
 
   flutter_controller_->engine()->SetNextFrameCallback([&]() {
     this->Show();
@@ -41,6 +83,15 @@ bool FlutterWindow::OnCreate() {
 
 void FlutterWindow::OnDestroy() {
   if (flutter_controller_) {
+#ifdef _DEBUG
+    if (flutter_controller_->view() != nullptr) {
+      HWND child_hwnd = flutter_controller_->view()->GetNativeWindow();
+      if (child_hwnd != nullptr) {
+        ::RemoveWindowSubclass(child_hwnd, &DebugSuppressUiaSubclassProc,
+                               kDebugSuppressUiaSubclassId);
+      }
+    }
+#endif
     flutter_controller_ = nullptr;
   }
 
@@ -51,6 +102,12 @@ LRESULT
 FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
                               WPARAM const wparam,
                               LPARAM const lparam) noexcept {
+#ifdef _DEBUG
+  if (message == WM_GETOBJECT) {
+    return 0;
+  }
+#endif
+
   // Give Flutter, including plugins, an opportunity to handle window messages.
   if (flutter_controller_) {
     std::optional<LRESULT> result =

@@ -28,36 +28,8 @@ class UpdateDialog extends StatefulWidget {
   /// Determina si la URL de la API (`pos_api`) apunta a ESTA misma computadora
   /// (`localhost`, `127.0.0.1`, `::1` o cualquiera de las direcciones IPv4/IPv6
   /// de las interfaces de red locales de esta máquina).
-  static Future<bool> doesApiUrlPointToThisMachine(String apiUrl) async {
-    try {
-      final uri = Uri.parse(apiUrl.trim());
-      final host = uri.host.trim().toLowerCase();
-      if (host.isEmpty) return true;
-      if (host == 'localhost' || host == '127.0.0.1' || host == '::1') {
-        return true;
-      }
-
-      // Si no es una IP privada LAN (ej. túnel Cloudflare remoto), no es local
-      if (!AppConfig.isPrivateLanIpUrl(apiUrl)) {
-        return false;
-      }
-
-      final interfaces = await NetworkInterface.list(
-        includeLoopback: true,
-        type: InternetAddressType.any,
-      );
-      for (final iface in interfaces) {
-        for (final addr in iface.addresses) {
-          if (addr.address.trim().toLowerCase() == host) {
-            return true;
-          }
-        }
-      }
-      return false;
-    } catch (_) {
-      return true;
-    }
-  }
+  static Future<bool> doesApiUrlPointToThisMachine(String apiUrl) =>
+      UpdateService.doesApiUrlPointToThisMachine(apiUrl);
 
   @override
   State<UpdateDialog> createState() => _UpdateDialogState();

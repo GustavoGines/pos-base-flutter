@@ -329,5 +329,55 @@ void main() {
       expect(recordedRequests.length, 1);
       expect(recordedRequests[0].headers['X-Admin-Pin'], 'GET_PIN_4321');
     });
+
+    test('Adversarial A3: INVALID_ADMIN_PIN and body-PIN endpoints (/system/demo/*, /shifts/*/close) do not trigger second AdminPinDialog or duplicate retry', () async {
+      int promptCount = 0;
+      final recordedRequests = <http.BaseRequest>[];
+      final mockClient = MockClient((request) async {
+        recordedRequests.add(request);
+        if (request.url.path.endsWith('/close')) {
+          return http.Response(
+            jsonEncode({'message': 'PIN de autorización incorrecto.'}),
+            403,
+            headers: {'content-type': 'application/json'},
+          );
+        }
+        return http.Response(
+          jsonEncode({
+            'error_code': 'INVALID_ADMIN_PIN',
+            'message': 'El PIN de administrador ingresado es incorrecto.',
+          }),
+          403,
+          headers: {'content-type': 'application/json'},
+        );
+      });
+
+      final apiClient = ApiClient(mockClient);
+      apiClient.onPermissionDenied = (_) async {
+        promptCount++;
+        return '9999';
+      };
+
+      final resDemo = await apiClient.post(
+        Uri.parse('http://localhost/api/system/demo/prepare-clean-trial'),
+        body: jsonEncode({'admin_pin': '0000', 'confirmation_text': 'REINICIAR PRUEBA'}),
+      );
+      expect(resDemo.statusCode, 403);
+
+      final resShift = await apiClient.post(
+        Uri.parse('http://localhost/api/shifts/15/close'),
+        body: jsonEncode({'actual_balance': 1000, 'pin': '0000'}),
+      );
+      expect(resShift.statusCode, 403);
+
+      final resCashMov = await apiClient.post(
+        Uri.parse('http://localhost/api/cash-movements'),
+        body: jsonEncode({'amount': 500, 'admin_pin': '0000'}),
+      );
+      expect(resCashMov.statusCode, 403);
+
+      expect(promptCount, 0, reason: 'Must never open a second AdminPinDialog when body PIN failed');
+      expect(recordedRequests.length, 3, reason: 'Must send each request exactly once without burning double RateLimiter hits');
+    });
   });
 }

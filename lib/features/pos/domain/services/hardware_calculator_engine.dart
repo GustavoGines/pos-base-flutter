@@ -33,12 +33,57 @@ enum RoofPricingMode {
   perM2,          // Precio por m² (ancho total x largo)
 }
 
+/// Modo de entrada geométrica para Chapas / Techos.
+enum RoofInputMode {
+  singleSlope,    // 1 Agua (Ancho × Caída)
+  gableTwoSlopes, // 2 Aguas simétricas (×2 faldones + cumbrera)
+  directM2,       // Estimado rápido por m² totales
+}
+
+/// Modo de entrada de superficie para Pintura / Membrana.
+enum PaintSurfaceMode {
+  singleSurface, // 1 Pared / Losa (Largo × Alto)
+  roomFourWalls, // Pieza completa (4 paredes por perímetro + cielorraso/aberturas opc.)
+  directM2,      // m² Totales directos
+}
+
 /// Modo de rendimiento en Pintura / Membrana:
 /// - [perCoat]: el rendimiento cargado es por mano -> Litros = (Superficie * Manos) / Rendimiento.
 /// - [finalTotal]: el rendimiento cargado ya es trabajo terminado (todas las manos incluidas, típico en Membrana Líquida) -> Litros = Superficie / Rendimiento.
 enum PaintYieldMode {
   perCoat,
   finalTotal,
+}
+
+/// Resultado geométrico del cálculo rápido de una habitación (4 paredes + techo opcional - aberturas).
+class PaintRoomDimensionsResult {
+  final bool isValid;
+  final String? errorMessage;
+  final double roomWidthM;
+  final double roomLengthM;
+  final double wallHeightM;
+  final double perimeterM;
+  final double wallsAreaM2;
+  final double ceilingAreaM2;
+  final double grossAreaM2;
+  final double openingsDeductedM2;
+  final double netAreaM2;
+  final bool openingsClamped;
+
+  const PaintRoomDimensionsResult({
+    required this.isValid,
+    this.errorMessage,
+    this.roomWidthM = 0,
+    this.roomLengthM = 0,
+    this.wallHeightM = 0,
+    this.perimeterM = 0,
+    this.wallsAreaM2 = 0,
+    this.ceilingAreaM2 = 0,
+    this.grossAreaM2 = 0,
+    this.openingsDeductedM2 = 0,
+    this.netAreaM2 = 0,
+    this.openingsClamped = false,
+  });
 }
 
 class ComplementSuggestion {
@@ -97,6 +142,7 @@ class RoofCalculationResult {
   final bool isValid;
   final String? errorMessage;
   final bool isAreaEstimate;
+  final int slopesCount;
   final double wastePercent;
   final double roofWidthM;
   final double roofSlopeLengthM;
@@ -118,6 +164,7 @@ class RoofCalculationResult {
     required this.isValid,
     this.errorMessage,
     this.isAreaEstimate = false,
+    this.slopesCount = 1,
     this.wastePercent = 0,
     this.roofWidthM = 0,
     this.roofSlopeLengthM = 0,
@@ -374,8 +421,90 @@ class HardwareCalculatorEngine {
     return keywords.any(lowerText.contains);
   }
 
+  /// Detecta accesorios, herramientas, fijaciones o rollos sólidos que suelen contener
+  /// palabras como "pintura", "techo", "chapa" o "madera" pero NO son productos de superficie
+  /// calculables por m²/litros/tablas/chapas cuando carecen de `calcConfig` explícito.
+  static bool isHardwareAccessoryOrTool(String rawText) {
+    final t = rawText.toLowerCase();
+    const accessoryPatterns = [
+      'rodillo',
+      'pincel',
+      'brocha',
+      'bandeja',
+      'extensor',
+      'cinta ',
+      'cinta de',
+      'enmascarar',
+      'papel madera',
+      'carton corrugado',
+      'cartón corrugado',
+      'lija',
+      'espatula',
+      'espátula',
+      'llana',
+      'aguarras',
+      'aguarrás',
+      'thinner',
+      'diluyente',
+      'removedor',
+      'entonador',
+      'colorante',
+      'venda ',
+      'manta geotextil',
+      'geotextil',
+      'membrana asfaltica',
+      'membrana asfáltica',
+      'membrana aluminizada',
+      'membrana con aluminio',
+      'membrana c/ aluminio',
+      'membrana en rollo',
+      'tornillo',
+      'autoperforante',
+      'clavo',
+      'grampa',
+      'grapa',
+      'tarugo',
+      'bulon',
+      'bulón',
+      'tuerca',
+      'arandela',
+      'remache',
+      'varilla roscada',
+      'mecha ',
+      'broca ',
+      'disco ',
+      'sierra ',
+      'tijera ',
+      'martillo',
+      'tenaza',
+      'cumbrera',
+      'canaleta',
+      'babet',
+      'cenefa',
+      'caballete',
+      'aislante',
+      'bajo techo',
+      'espuma polietileno',
+      'lana de vidrio',
+      'cola vinilica',
+      'cola vinílica',
+      'adhesivo',
+      'masilla',
+      'enduido',
+      'fijador',
+      'sellador',
+      'silicona',
+      'tabla de picar',
+      'tabla asado',
+      'tabla para asado',
+      'caja de chapa',
+      'balde albañil',
+    ];
+    return accessoryPatterns.any(t.contains);
+  }
+
   /// Analiza solo si el texto corresponde explícitamente a un ítem calculable
-  /// (Maderas, Chapas, Pintura). Devuelve `null` para tornillos/bulones/etc.
+  /// (Maderas, Chapas, Pintura). Devuelve `null` para tornillos/bulones/accesorios.
   static Map<String, dynamic>? tryInferExplicitConfig({
     required String name,
     String? technicalSpec,
@@ -385,7 +514,9 @@ class HardwareCalculatorEngine {
       if (technicalSpec != null && technicalSpec.trim().isNotEmpty)
         technicalSpec.trim(),
     ].join(' ').trim().toLowerCase();
-    if (combined.isEmpty || !_looksLikeHardwareCalcSubject(combined)) {
+    if (combined.isEmpty ||
+        !_looksLikeHardwareCalcSubject(combined) ||
+        isHardwareAccessoryOrTool(combined)) {
       return null;
     }
     final result = analyzeProductText(name: name, technicalSpec: technicalSpec);
@@ -884,33 +1015,39 @@ class HardwareCalculatorEngine {
     required double sheetLengthM,
     double longitudinalOverlapM = 0.20,
     RoofPricingMode pricingMode = RoofPricingMode.perSheet,
+    int slopesCount = 1,
   }) {
+    final safeSlopes = slopesCount >= 2 ? 2 : 1;
     if (!roofWidthM.isFinite ||
         !roofSlopeLengthM.isFinite ||
         !sheetNominalWidthM.isFinite ||
         !sheetUsefulWidthM.isFinite ||
         !sheetLengthM.isFinite ||
         !longitudinalOverlapM.isFinite) {
-      return const RoofCalculationResult(
+      return RoofCalculationResult(
         isValid: false,
+        slopesCount: safeSlopes,
         errorMessage: 'Ingresá valores numéricos válidos.',
       );
     }
     if (roofWidthM <= 0 || roofSlopeLengthM <= 0) {
-      return const RoofCalculationResult(
+      return RoofCalculationResult(
         isValid: false,
+        slopesCount: safeSlopes,
         errorMessage: 'Ingresá el ancho del techo y el largo de la caída.',
       );
     }
     if (sheetUsefulWidthM <= 0 || sheetNominalWidthM <= 0) {
-      return const RoofCalculationResult(
+      return RoofCalculationResult(
         isValid: false,
+        slopesCount: safeSlopes,
         errorMessage: 'El ancho útil y total de la chapa deben ser mayores a 0.',
       );
     }
     if (sheetLengthM <= 0) {
-      return const RoofCalculationResult(
+      return RoofCalculationResult(
         isValid: false,
+        slopesCount: safeSlopes,
         errorMessage: 'El largo de la chapa debe ser mayor a 0.',
       );
     }
@@ -919,14 +1056,16 @@ class HardwareCalculatorEngine {
         sheetLengthM > 50 ||
         sheetNominalWidthM > 50 ||
         sheetUsefulWidthM > 50) {
-      return const RoofCalculationResult(
+      return RoofCalculationResult(
         isValid: false,
+        slopesCount: safeSlopes,
         errorMessage: 'Las medidas ingresadas superan el rango máximo permitido.',
       );
     }
     if (sheetUsefulWidthM > sheetNominalWidthM + 1e-6) {
-      return const RoofCalculationResult(
+      return RoofCalculationResult(
         isValid: false,
+        slopesCount: safeSlopes,
         errorMessage: 'El ancho útil de la chapa no puede superar al ancho total.',
       );
     }
@@ -936,8 +1075,9 @@ class HardwareCalculatorEngine {
     // Validación crítica cuando la caída supera el largo de 1 chapa y requiere empalme longitudinal:
     if (roofSlopeLengthM > sheetLengthM + 1e-6 &&
         sheetLengthM <= safeOverlap + 0.05) {
-      return const RoofCalculationResult(
+      return RoofCalculationResult(
         isValid: false,
+        slopesCount: safeSlopes,
         errorMessage:
             'El largo de la chapa debe ser mayor al solape longitudinal para poder cubrir la caída.',
       );
@@ -945,12 +1085,13 @@ class HardwareCalculatorEngine {
 
     final rawColumns = (roofWidthM - 1e-9) / sheetUsefulWidthM;
     if (!rawColumns.isFinite || rawColumns > 1000000) {
-      return const RoofCalculationResult(
+      return RoofCalculationResult(
         isValid: false,
+        slopesCount: safeSlopes,
         errorMessage: 'La cantidad de hiladas supera el límite permitido.',
       );
     }
-    final columns = math.max(1, rawColumns.ceil());
+    final columnsPerSlope = math.max(1, rawColumns.ceil());
 
     final int rows;
     if (roofSlopeLengthM <= sheetLengthM + 1e-6) {
@@ -959,18 +1100,20 @@ class HardwareCalculatorEngine {
       final effectiveStep = sheetLengthM - safeOverlap;
       final rawRows = ((roofSlopeLengthM - safeOverlap) - 1e-9) / effectiveStep;
       if (!rawRows.isFinite || rawRows > 1000000) {
-        return const RoofCalculationResult(
+        return RoofCalculationResult(
           isValid: false,
+          slopesCount: safeSlopes,
           errorMessage: 'La cantidad de tramos supera el límite permitido.',
         );
       }
       rows = math.max(1, rawRows.ceil());
     }
 
-    final totalSheets = columns * rows;
+    final totalSheets = columnsPerSlope * rows * safeSlopes;
     if (totalSheets > 10000000) {
-      return const RoofCalculationResult(
+      return RoofCalculationResult(
         isValid: false,
+        slopesCount: safeSlopes,
         errorMessage: 'La cantidad total de chapas supera el límite permitido.',
       );
     }
@@ -985,7 +1128,7 @@ class HardwareCalculatorEngine {
     final totalLinearMeters = _round3(totalSheets * sheetLengthM);
     final totalNominalM2 =
         _round3(totalSheets * sheetLengthM * sheetNominalWidthM);
-    final roofAreaM2 = _round3(roofWidthM * roofSlopeLengthM);
+    final roofAreaM2 = _round3(roofWidthM * roofSlopeLengthM * safeSlopes);
 
     late final double billingQty;
     late final String billingUnit;
@@ -1008,19 +1151,22 @@ class HardwareCalculatorEngine {
     final wStr = _fmtNum(roofWidthM, decimals: 2);
     final sStr = _fmtNum(roofSlopeLengthM, decimals: 2);
     final layoutText = rows > 1
-        ? '$columns hiladas x $rows tramos (solape ${_fmtNum(safeOverlap * 100, decimals: 0)}cm)'
-        : '$columns chapas en 1 tramo';
+        ? '$columnsPerSlope hiladas x $rows tramos (solape ${_fmtNum(safeOverlap * 100, decimals: 0)}cm)'
+        : '$columnsPerSlope chapas en 1 tramo';
 
-    final note =
-        'Cálculo Techo ${wStr}x${sStr}m (${_fmtNum(roofAreaM2, decimals: 1)} m2): '
-        '$totalSheets chapas de ${lenStr}m ($layoutText - ${_fmtNum(totalLinearMeters, decimals: 1)} ml)';
+    final note = safeSlopes == 2
+        ? 'Cálculo Techo 2 Aguas (${wStr}x${sStr}m x2 = ${_fmtNum(roofAreaM2, decimals: 1)} m2): '
+            '$totalSheets chapas de ${lenStr}m ($layoutText por agua - ${_fmtNum(totalLinearMeters, decimals: 1)} ml)'
+        : 'Cálculo Techo ${wStr}x${sStr}m (${_fmtNum(roofAreaM2, decimals: 1)} m2): '
+            '$totalSheets chapas de ${lenStr}m ($layoutText - ${_fmtNum(totalLinearMeters, decimals: 1)} ml)';
 
     // Complementos orientativos:
     // 1. Tornillos autoperforantes (~7 por m² de techo)
     final screwsCount = math.max(totalSheets * 6, (roofAreaM2 * 7).ceil());
-    // 2. Perfiles C / Clavaderas (1 cada ~1.00m de caída + cumbrera/alero)
-    final purlinLines = (roofSlopeLengthM / 1.0).ceil() + 1;
-    final purlinLinearMeters = (purlinLines * roofWidthM).ceil();
+    // 2. Perfiles C / Clavaderas (1 cada ~1.00m de caída + cumbrera/alero por faldón)
+    final purlinLinesPerSlope = (roofSlopeLengthM / 1.0).ceil() + 1;
+    final totalPurlinLines = purlinLinesPerSlope * safeSlopes;
+    final purlinLinearMeters = (totalPurlinLines * roofWidthM).ceil();
 
     final complements = <ComplementSuggestion>[
       ComplementSuggestion(
@@ -1030,20 +1176,29 @@ class HardwareCalculatorEngine {
         detailHint: 'Aprox. 6-7 autoperforantes por m²',
       ),
       ComplementSuggestion(
-        title: 'Perfiles / Clavaderas ($purlinLines líneas)',
+        title: 'Perfiles / Clavaderas ($totalPurlinLines líneas)',
         quantityLabel: '~$purlinLinearMeters ml',
         searchKeyword: 'Perfil',
-        detailHint: '$purlinLines líneas de ${wStr}m (c/ ~1.0m de caída)',
+        detailHint: '$totalPurlinLines líneas de ${wStr}m (c/ ~1.0m de caída)',
       ),
+      if (safeSlopes == 2)
+        ComplementSuggestion(
+          title: 'Cumbrera p/ 2 Aguas',
+          quantityLabel: '~${roofWidthM.ceil()} ml',
+          searchKeyword: 'Cumbrera',
+          detailHint: 'Encuentro superior de las 2 aguas (${wStr}m)',
+        ),
     ];
 
     return RoofCalculationResult(
       isValid: true,
+      slopesCount: safeSlopes,
       roofWidthM: roofWidthM,
       roofSlopeLengthM: roofSlopeLengthM,
       roofAreaM2: roofAreaM2,
-      usefulAreaCoveredM2: _round3(totalSheets * sheetLengthM * sheetUsefulWidthM),
-      columnsAcrossWidth: columns,
+      usefulAreaCoveredM2:
+          _round3(totalSheets * sheetLengthM * sheetUsefulWidthM),
+      columnsAcrossWidth: columnsPerSlope,
       rowsAlongSlope: rows,
       coveredSlopeLengthM: coveredSlopeLengthM,
       surplusPerColumnM: surplusPerColumnM,
@@ -1203,6 +1358,70 @@ class HardwareCalculatorEngine {
 
   // ── 5. MOTOR DE CÁLCULO: PINTURA Y MEMBRANA LÍQUIDA ──────────────────────
 
+  /// Calcula la superficie neta de las 4 paredes de una habitación (`2 * (Ancho + Largo) * Alto`),
+  /// sumando opcionalmente el cielorraso (`Ancho * Largo`) y descontando puertas (`1.8 m²`)
+  /// y ventanas (`1.5 m²`) con un piso de seguridad del 25% del área bruta.
+  static PaintRoomDimensionsResult calculateRoomPaintSurface({
+    required double roomWidthM,
+    required double roomLengthM,
+    required double wallHeightM,
+    bool includeCeiling = false,
+    int doorsCount = 0,
+    int windowsCount = 0,
+    double doorAreaM2 = 1.8,
+    double windowAreaM2 = 1.5,
+  }) {
+    if (!roomWidthM.isFinite ||
+        !roomLengthM.isFinite ||
+        !wallHeightM.isFinite) {
+      return const PaintRoomDimensionsResult(
+        isValid: false,
+        errorMessage: 'Ingresá valores numéricos válidos para la habitación.',
+      );
+    }
+    if (roomWidthM <= 0 || roomLengthM <= 0 || wallHeightM <= 0) {
+      return const PaintRoomDimensionsResult(
+        isValid: false,
+        errorMessage: 'Ingresá el ancho, largo y alto de la pieza.',
+      );
+    }
+    if (roomWidthM > 1000 || roomLengthM > 1000 || wallHeightM > 200) {
+      return const PaintRoomDimensionsResult(
+        isValid: false,
+        errorMessage: 'Las medidas de la pieza superan el rango permitido.',
+      );
+    }
+
+    final perimeter = _round3(2.0 * (roomWidthM + roomLengthM));
+    final wallsArea = _round3(perimeter * wallHeightM);
+    final ceilingArea =
+        includeCeiling ? _round3(roomWidthM * roomLengthM) : 0.0;
+    final grossArea = _round3(wallsArea + ceilingArea);
+
+    final safeDoors = math.max(0, doorsCount);
+    final safeWindows = math.max(0, windowsCount);
+    final rawOpenings = _round3((safeDoors * doorAreaM2) + (safeWindows * windowAreaM2));
+    final minFloorArea = math.min(grossArea, math.max(0.5, grossArea * 0.25));
+    final unclampedNet = grossArea - rawOpenings;
+    final clamped = rawOpenings > 0 && unclampedNet < minFloorArea;
+    final netArea = _round3(math.max(minFloorArea, unclampedNet));
+    final effectiveDeducted = _round3(math.max(0.0, grossArea - netArea));
+
+    return PaintRoomDimensionsResult(
+      isValid: true,
+      roomWidthM: roomWidthM,
+      roomLengthM: roomLengthM,
+      wallHeightM: wallHeightM,
+      perimeterM: perimeter,
+      wallsAreaM2: wallsArea,
+      ceilingAreaM2: ceilingArea,
+      grossAreaM2: grossArea,
+      openingsDeductedM2: effectiveDeducted,
+      netAreaM2: netArea,
+      openingsClamped: clamped,
+    );
+  }
+
   static PaintCalculationResult calculatePaint({
     required double surfaceAreaM2,
     required int coats,
@@ -1210,6 +1429,7 @@ class HardwareCalculatorEngine {
     required double containerLiters,
     PaintYieldMode yieldMode = PaintYieldMode.perCoat,
     double wastePercent = 0.0,
+    String? surfaceContextNote,
   }) {
     if (!surfaceAreaM2.isFinite ||
         !yieldM2PerLiter.isFinite ||
@@ -1283,8 +1503,12 @@ class HardwareCalculatorEngine {
         ? 'rend. final ${_fmtNum(yieldM2PerLiter, decimals: 1)} m2/L ($coats manos)'
         : '$coats ${coats == 1 ? "mano" : "manos"} - rend. ${_fmtNum(yieldM2PerLiter, decimals: 1)} m2/L';
 
+    final contextPrefix =
+        (surfaceContextNote != null && surfaceContextNote.trim().isNotEmpty)
+            ? ' (${surfaceContextNote.trim()})'
+            : '';
     final note =
-        'Cálculo Pintura: $containersNeeded env. de ${capStr}L/Kg '
+        'Cálculo Pintura$contextPrefix: $containersNeeded env. de ${capStr}L/Kg '
         '(necesita ${litersStr}L p/ $areaStr m2 - $modeNote)';
 
     final complements = <ComplementSuggestion>[

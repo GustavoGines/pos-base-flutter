@@ -101,6 +101,7 @@ class SupplierQuickGridDialog extends StatefulWidget {
 class _SupplierQuickGridDialogState extends State<SupplierQuickGridDialog> {
   final List<_QuickGridRowModel> _rows = [];
   final TextEditingController _marginCtrl = TextEditingController(text: '35');
+  final TextEditingController _freightPctCtrl = TextEditingController();
   final ScrollController _horizontalScrollCtrl = ScrollController();
 
   int? _supplierId;
@@ -157,7 +158,10 @@ class _SupplierQuickGridDialogState extends State<SupplierQuickGridDialog> {
     }
     final cat = categories.where((c) => c.id == effectiveCategoryId).firstOrNull;
     final rubro = _resolveCategoryRubro(cat);
-    return baseProfile.forCategoryRubro(rubro);
+    return baseProfile.resolveItemProfile(
+      rubro,
+      hasMultiRubro: settingsProv?.features.multiRubro ?? false,
+    );
   }
 
   _QuickGridRowModel _createEmptyRow([BusinessVerticalProfile? profile]) {
@@ -213,6 +217,7 @@ class _SupplierQuickGridDialogState extends State<SupplierQuickGridDialog> {
   @override
   void dispose() {
     _marginCtrl.dispose();
+    _freightPctCtrl.dispose();
     _horizontalScrollCtrl.dispose();
     for (final row in _rows) {
       row.dispose();
@@ -228,9 +233,27 @@ class _SupplierQuickGridDialogState extends State<SupplierQuickGridDialog> {
     return val;
   }
 
+  double _parseFreightPercent() {
+    final raw = _freightPctCtrl.text.trim().replaceAll(',', '.');
+    if (raw.isEmpty) return 0.0;
+    final val = double.tryParse(raw);
+    if (val == null || val <= 0) return 0.0;
+    return val.clamp(0.0, 500.0);
+  }
+
+  double _effectiveCostForRow(_QuickGridRowModel row) {
+    final baseCost = ArsThousandsInputFormatter.parse(row.costCtrl.text);
+    if (baseCost <= 0) return 0.0;
+    final freightPct = _parseFreightPercent();
+    if (freightPct <= 0.004) return baseCost;
+    return double.parse(
+      (baseCost * (1.0 + (freightPct / 100.0))).toStringAsFixed(2),
+    );
+  }
+
   void _recalculateRowPriceFromCost(_QuickGridRowModel row) {
     if (row.manualPriceOverride) return;
-    final cost = ArsThousandsInputFormatter.parse(row.costCtrl.text);
+    final cost = _effectiveCostForRow(row);
     final margin = _parseDefaultMargin();
     if (cost > 0 && margin != null) {
       final pvp = double.parse((cost * (1 + (margin / 100))).toStringAsFixed(2));
@@ -296,7 +319,7 @@ class _SupplierQuickGridDialogState extends State<SupplierQuickGridDialog> {
         row.errorText = null;
       }
       for (final row in activeRows) {
-        final costVal = ArsThousandsInputFormatter.parse(row.costCtrl.text);
+        final costVal = _effectiveCostForRow(row);
         final priceVal = ArsThousandsInputFormatter.parse(row.priceCtrl.text);
         if (row.nameCtrl.text.trim().isEmpty) {
           row.errorText = 'Falta nombre';
@@ -356,13 +379,26 @@ class _SupplierQuickGridDialogState extends State<SupplierQuickGridDialog> {
                   )
                 : null);
 
+        final baseCost = ArsThousandsInputFormatter.parse(row.costCtrl.text);
+        final freightPct = _parseFreightPercent();
+        final effectiveCost = _effectiveCostForRow(row);
+        final freightPerUnit = (freightPct > 0.004 && baseCost > 0)
+            ? double.parse((effectiveCost - baseCost).toStringAsFixed(2))
+            : 0.0;
+
         final payload = <String, dynamic>{
           'name': nameText,
           'barcode': barcodeText,
           'supplier_sku': skuText.isEmpty ? null : skuText,
           'technical_spec': specText.isEmpty ? null : specText,
           'storage_location': locText.isEmpty ? null : locText,
-          'cost_price': ArsThousandsInputFormatter.parse(row.costCtrl.text),
+          'cost_price': effectiveCost,
+          if (freightPerUnit > 0.004) ...{
+            'base_cost_price': baseCost,
+            'supplier_freight_cost': freightPerUnit,
+            'supplier_freight_mode': 'percent_of_cost',
+            'supplier_freight_raw_value': freightPct,
+          },
           'selling_price': ArsThousandsInputFormatter.parse(row.priceCtrl.text),
           'iva_rate': _ivaRate,
           'stock': stockParsed < 0 ? 0.0 : stockParsed,
@@ -735,6 +771,25 @@ class _SupplierQuickGridDialogState extends State<SupplierQuickGridDialog> {
           onChanged: (_) => _recalculateAllAutoPrices(),
         );
 
+    Widget buildFreightPctControl() => Tooltip(
+          message:
+              'Opcional: suma este % de flete al Costo Lista de cada fila y recalcula el PVP',
+          child: TextFormField(
+            key: const ValueKey('quick_grid_freight_pct_field'),
+            controller: _freightPctCtrl,
+            enabled: !_isSaving,
+            decoration: const InputDecoration(
+              labelText: '+% Flete',
+              hintText: '0',
+              suffixText: '%',
+              border: OutlineInputBorder(),
+              isDense: true,
+            ),
+            keyboardType: const TextInputType.numberWithOptions(decimal: true),
+            onChanged: (_) => _recalculateAllAutoPrices(),
+          ),
+        );
+
     Widget buildIvaControl() => DropdownButtonFormField<double>(
           isExpanded: true,
           initialValue: _ivaRate,
@@ -775,10 +830,12 @@ class _SupplierQuickGridDialogState extends State<SupplierQuickGridDialog> {
                 const SizedBox(width: 10),
                 Expanded(flex: 2, child: buildBrandControl()),
                 const SizedBox(width: 10),
-                SizedBox(width: 118, child: buildMarginControl()),
+                SizedBox(width: 112, child: buildMarginControl()),
+                const SizedBox(width: 8),
+                SizedBox(width: 102, child: buildFreightPctControl()),
                 if (isResponsableInscripto) ...[
-                  const SizedBox(width: 10),
-                  SizedBox(width: 102, child: buildIvaControl()),
+                  const SizedBox(width: 8),
+                  SizedBox(width: 98, child: buildIvaControl()),
                 ],
               ],
             );
@@ -793,7 +850,8 @@ class _SupplierQuickGridDialogState extends State<SupplierQuickGridDialog> {
                 SizedBox(width: 260, child: buildSupplierControl()),
               SizedBox(width: 230, child: buildCategoryControl()),
               SizedBox(width: 220, child: buildBrandControl()),
-              SizedBox(width: 124, child: buildMarginControl()),
+              SizedBox(width: 118, child: buildMarginControl()),
+              SizedBox(width: 108, child: buildFreightPctControl()),
               if (isResponsableInscripto)
                 SizedBox(width: 104, child: buildIvaControl()),
             ],

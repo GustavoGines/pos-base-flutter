@@ -8,6 +8,10 @@ class Product {
   final String? barcode;
   final String internalCode;
   final double costPrice;
+  final double? baseCostPrice;
+  final double? supplierFreightCost;
+  final String? supplierFreightMode;
+  final double? supplierFreightRawValue;
   final double sellingPrice;
   // [hardware_store] Listas de Precio — null en clientes retail
   final double? priceWholesale;
@@ -51,6 +55,10 @@ class Product {
     this.barcode,
     required this.internalCode,
     required this.costPrice,
+    this.baseCostPrice,
+    this.supplierFreightCost,
+    this.supplierFreightMode,
+    this.supplierFreightRawValue,
     required this.sellingPrice,
     this.priceWholesale, // [hardware_store]
     this.priceCard,      // [hardware_store]
@@ -109,6 +117,12 @@ class Product {
 
   bool get isMetricOrLiquidUnit =>
       metricOrLiquidUnitTypes.contains(unitType.trim().toLowerCase());
+
+  bool get hasSupplierFreightBreakdown =>
+      !isCombo &&
+      !isService &&
+      (supplierFreightCost ?? 0.0) > 0.004 &&
+      costPrice > 0.004;
 
   /// Indica si este producto pertenece a un rubro o configuración F7 de Ferretería / Maderera.
   bool get hasHardwareCalcAccess {
@@ -345,6 +359,11 @@ class Product {
     String? barcode,
     String? internalCode,
     double? costPrice,
+    double? baseCostPrice,
+    double? supplierFreightCost,
+    String? supplierFreightMode,
+    double? supplierFreightRawValue,
+    bool clearFreightBreakdown = false,
     double? sellingPrice,
     double? priceWholesale, // [hardware_store]
     double? priceCard,      // [hardware_store]
@@ -398,6 +417,17 @@ class Product {
       barcode: barcode ?? this.barcode,
       internalCode: internalCode ?? this.internalCode,
       costPrice: costPrice ?? this.costPrice,
+      baseCostPrice:
+          clearFreightBreakdown ? null : (baseCostPrice ?? this.baseCostPrice),
+      supplierFreightCost: clearFreightBreakdown
+          ? null
+          : (supplierFreightCost ?? this.supplierFreightCost),
+      supplierFreightMode: clearFreightBreakdown
+          ? null
+          : (supplierFreightMode ?? this.supplierFreightMode),
+      supplierFreightRawValue: clearFreightBreakdown
+          ? null
+          : (supplierFreightRawValue ?? this.supplierFreightRawValue),
       sellingPrice: sellingPrice ?? this.sellingPrice,
       priceWholesale: priceWholesale ?? this.priceWholesale, // [hardware_store]
       priceCard: priceCard ?? this.priceCard,                 // [hardware_store]

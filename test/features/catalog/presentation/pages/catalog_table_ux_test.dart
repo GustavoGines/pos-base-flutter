@@ -107,6 +107,11 @@ class _StatefulFakeCatalogProvider extends ChangeNotifier
     String? name,
     double? sellingPrice,
     double? costPrice,
+    double? baseCostPrice,
+    double? supplierFreightCost,
+    String? supplierFreightMode,
+    double? supplierFreightRawValue,
+    bool clearFreightBreakdown = false,
     double? ivaRate,
     String? barcode,
   }) async {
@@ -118,6 +123,11 @@ class _StatefulFakeCatalogProvider extends ChangeNotifier
     final updated = _products[idx].copyWith(
       sellingPrice: sellingPrice ?? _products[idx].sellingPrice,
       costPrice: costPrice ?? _products[idx].costPrice,
+      baseCostPrice: baseCostPrice,
+      supplierFreightCost: supplierFreightCost,
+      supplierFreightMode: supplierFreightMode,
+      supplierFreightRawValue: supplierFreightRawValue,
+      clearFreightBreakdown: clearFreightBreakdown,
     );
     _products[idx] = updated;
     _lastUpdatedProduct = updated;

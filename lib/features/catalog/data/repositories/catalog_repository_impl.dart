@@ -429,12 +429,14 @@ class CatalogRepositoryImpl implements CatalogRepository {
     String filename, {
     int? defaultSupplierId,
     double? defaultMarginPercent,
+    double? freightPercent,
   }) async {
     return await remoteDataSource.importProducts(
       fileBytes,
       filename,
       defaultSupplierId: defaultSupplierId,
       defaultMarginPercent: defaultMarginPercent,
+      freightPercent: freightPercent,
     );
   }
 

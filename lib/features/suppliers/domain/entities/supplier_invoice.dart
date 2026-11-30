@@ -14,6 +14,9 @@ class SupplierInvoice extends Equatable {
   final String? receiptFileUrl;
   final double? taxAmount;
   final double? freightAmount;
+  final bool prorateFreight;
+  final String freightProrationMode; // 'by_subtotal' | 'by_quantity'
+  final double? externalFreightAmount;
   final double? discountAmount;
   final String? editReason;
   final List<dynamic>? items;
@@ -49,6 +52,9 @@ class SupplierInvoice extends Equatable {
     this.receiptFileUrl,
     this.taxAmount,
     this.freightAmount,
+    this.prorateFreight = false,
+    this.freightProrationMode = 'by_subtotal',
+    this.externalFreightAmount,
     this.discountAmount,
     this.editReason,
     this.items,
@@ -95,6 +101,9 @@ class SupplierInvoice extends Equatable {
     String? receiptFileUrl,
     double? taxAmount,
     double? freightAmount,
+    bool? prorateFreight,
+    String? freightProrationMode,
+    double? externalFreightAmount,
     double? discountAmount,
     String? editReason,
     List<dynamic>? items,
@@ -128,6 +137,10 @@ class SupplierInvoice extends Equatable {
       receiptFileUrl: receiptFileUrl ?? this.receiptFileUrl,
       taxAmount: taxAmount ?? this.taxAmount,
       freightAmount: freightAmount ?? this.freightAmount,
+      prorateFreight: prorateFreight ?? this.prorateFreight,
+      freightProrationMode: freightProrationMode ?? this.freightProrationMode,
+      externalFreightAmount:
+          externalFreightAmount ?? this.externalFreightAmount,
       discountAmount: discountAmount ?? this.discountAmount,
       editReason: editReason ?? this.editReason,
       items: items ?? this.items,
@@ -164,6 +177,9 @@ class SupplierInvoice extends Equatable {
         receiptFileUrl,
         taxAmount,
         freightAmount,
+        prorateFreight,
+        freightProrationMode,
+        externalFreightAmount,
         discountAmount,
         editReason,
         items,

@@ -100,6 +100,7 @@ class _SpyImportCatalogProvider extends ChangeNotifier
     implements CatalogProvider {
   int? lastImportSupplierId;
   double? lastImportMarginPercent;
+  double? lastImportFreightPercent;
   String? lastImportFilename;
 
   @override
@@ -114,10 +115,12 @@ class _SpyImportCatalogProvider extends ChangeNotifier
     required String filename,
     int? defaultSupplierId,
     double? defaultMarginPercent,
+    double? freightPercent,
   }) async {
     lastImportFilename = filename;
     lastImportSupplierId = defaultSupplierId;
     lastImportMarginPercent = defaultMarginPercent;
+    lastImportFreightPercent = freightPercent;
     return {
       'created_count': 1,
       'updated_count': 0,
@@ -335,6 +338,7 @@ void main() {
         'lista.csv',
         defaultSupplierId: 7,
         defaultMarginPercent: 45.0,
+        freightPercent: 7.5,
       );
 
       expect(result['created_count'], 2);
@@ -342,6 +346,7 @@ void main() {
       final multipart = capturedRequest as http.MultipartRequest;
       expect(multipart.fields['default_supplier_id'], '7');
       expect(multipart.fields['default_margin_percent'], '45.0');
+      expect(multipart.fields['freight_percent'], '7.5');
     });
 
     testWidgets(
@@ -459,6 +464,128 @@ void main() {
     });
 
     testWidgets(
+        'SupplierInvoiceFormDialog prorratea flete y flete externo en Costo Real sin inflar deuda ni Costo Factura',
+        (tester) async {
+      await tester.binding.setSurfaceSize(const Size(1280, 900));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+
+      final paint = Product(
+        id: 52,
+        name: 'Látex Interior 4L',
+        internalCode: '00052',
+        unitType: 'un',
+        isSoldByWeight: false,
+        costPrice: 10000,
+        sellingPrice: 15000,
+        stock: 10,
+        active: true,
+      );
+
+      final fakeSupplier = _FakeSupplierProvider();
+      final repo = _Phase2CatalogRepository();
+      final catalogProv = CatalogProvider(
+        getProductsUseCase: GetProductsUseCase(repo),
+        repository: repo,
+      );
+
+      await tester.pumpWidget(
+        MultiProvider(
+          providers: [
+            ChangeNotifierProvider<SettingsProvider>.value(
+              value: _FakeSettingsProvider(taxCondition: 'monotributo'),
+            ),
+            ChangeNotifierProvider<SupplierProvider>.value(value: fakeSupplier),
+            ChangeNotifierProvider<PosProvider>.value(
+              value: _FakePosProvider(products: [paint]),
+            ),
+            ChangeNotifierProvider<CatalogProvider>.value(value: catalogProv),
+            ChangeNotifierProvider<AuthProvider>.value(
+              value: _FakeAuthProvider(),
+            ),
+            ChangeNotifierProvider<InventoryAlertsProvider>.value(
+              value: _FakeInventoryAlertsProvider(),
+            ),
+            Provider<ApiClient>.value(value: _FakeApiClient()),
+          ],
+          child: const MaterialApp(
+            home: Scaffold(
+              body: SupplierInvoiceFormDialog(
+                supplierId: 7,
+                supplierName: 'Corralón Norte SA',
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      await tester.enterText(find.byType(TextField).first, 'Látex');
+      await tester.pump(const Duration(milliseconds: 350));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Látex Interior 4L'));
+      await tester.pumpAndSettle();
+
+      await tester.enterText(
+        find.byKey(const ValueKey('invoice_item_qty_52_0')),
+        '10',
+      );
+      await tester.enterText(
+        find.byKey(const ValueKey('invoice_item_cost_52_0')),
+        '10000',
+      );
+      await tester.pumpAndSettle();
+
+      // Cargar Flete en factura ($2.000) + activar prorrateo + Flete Transporte Externo ($3.000)
+      await tester.enterText(
+        find.widgetWithText(TextFormField, 'Flete en Factura (\$)'),
+        '2000',
+      );
+      await tester.pumpAndSettle();
+
+      final prorateToggle = find.byKey(
+        const ValueKey('supplier_invoice_prorate_freight_toggle'),
+      );
+      await tester.ensureVisible(prorateToggle);
+      await tester.tap(prorateToggle);
+      await tester.pumpAndSettle();
+
+      final extToggle = find.byKey(
+        const ValueKey('supplier_invoice_external_freight_toggle'),
+      );
+      await tester.ensureVisible(extToggle);
+      await tester.tap(extToggle);
+      await tester.pumpAndSettle();
+
+      await tester.enterText(
+        find.byKey(const ValueKey('supplier_invoice_external_freight_input')),
+        '3000',
+      );
+      await tester.pumpAndSettle();
+
+      // 10 unidades: ($2.000 + $3.000) / 10 = +$500/u -> Costo Real c/Flete = $10.500
+      expect(
+        find.byKey(const ValueKey('invoice_item_landed_cost_52_0')),
+        findsOneWidget,
+      );
+      expect(find.textContaining('10.500'), findsWidgets);
+
+      await tester.ensureVisible(find.text('CONFIRMAR CARGA'));
+      await tester.tap(find.text('CONFIRMAR CARGA'));
+      await tester.pumpAndSettle();
+
+      final payload = fakeSupplier.lastInvoicePayload!;
+      // Total factura = 100.000 + 2.000 flete proveedor = 102.000 (NO suma los 3.000 externos)
+      expect(payload['amount'], 102000.0);
+      expect(payload['freight_amount'], 2000.0);
+      expect(payload['prorate_freight'], isTrue);
+      expect(payload['external_freight_amount'], 3000.0);
+      final line = (payload['items'] as List).first as Map<String, dynamic>;
+      // Costo factura puro intacto en $10.000; nuevo PVP recalculado al 50% sobre $10.500 = $15.750
+      expect(line['unit_cost'], 10000.0);
+      expect(line['new_selling_price'], 15750.0);
+    });
+
+    testWidgets(
         'CatalogImportDialog envía proveedor por defecto y % margen al importar',
         (tester) async {
       await tester.binding.setSurfaceSize(const Size(1280, 900));
@@ -492,6 +619,10 @@ void main() {
       await tester.pumpAndSettle();
 
       await tester.enterText(
+        find.byKey(const ValueKey('import_freight_percent_field')),
+        '7.5',
+      );
+      await tester.enterText(
         find.byKey(const ValueKey('import_default_margin_field')),
         '45',
       );
@@ -522,6 +653,7 @@ void main() {
       expect(spyCatalog.lastImportFilename, 'lista_corralon.csv');
       expect(spyCatalog.lastImportSupplierId, 7);
       expect(spyCatalog.lastImportMarginPercent, 45.0);
+      expect(spyCatalog.lastImportFreightPercent, 7.5);
     });
 
     testWidgets(

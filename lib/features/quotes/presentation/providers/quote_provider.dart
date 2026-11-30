@@ -129,6 +129,7 @@ class QuoteProvider extends ChangeNotifier {
     if (replacingItem != null) {
       final idx = _cart.indexOf(replacingItem);
       if (idx >= 0) {
+        final productChanged = _cart[idx].product.id != product.id;
         _cart[idx].product = product;
         _cart[idx].quantity = quantity;
         _cart[idx].customDetails = hasCustomDetails ? cleanDetails : null;
@@ -138,6 +139,13 @@ class QuoteProvider extends ChangeNotifier {
         _cart[idx].customFactor = _customFactor;
         _cart[idx].customTierLabel = _customTierLabel;
         _cart[idx].ignoreFixedPrices = _ignoreFixedPrices;
+        if (productChanged) {
+          _cart[idx].manualUnitPrice = null;
+          _cart[idx].manualCostPrice = null;
+          _cart[idx].agreedUnitPrice = null;
+          _cart[idx].manualSubtotal = null;
+          _cart[idx].customDescription = null;
+        }
         notifyListeners();
         return;
       }
@@ -243,14 +251,30 @@ class QuoteProvider extends ChangeNotifier {
         priceList: activePriceListKey,  // ← guardamos la lista usada en BD
       );
 
-      // Enriquecer items del quote con los datos del carrito en memoria (product e imageUrl)
+      // Enriquecer items del quote con los datos del carrito en memoria (product e imageUrl),
+      // priorizando correlación posicional para no mezclar dos líneas con el mismo SKU.
       final cartByProductId = {for (final c in _cart) c.product.id: c};
       final cartByName = {for (final c in _cart) c.product.name: c};
-      final enrichedItems = quote.items.map((it) {
-        if (it.product != null && it.imageUrl != null) return it;
-        final match = (it.productId != null ? cartByProductId[it.productId] : null) ?? cartByName[it.productName];
+      final enrichedItems = <QuoteItem>[];
+      for (var i = 0; i < quote.items.length; i++) {
+        final it = quote.items[i];
+        if (it.product != null && it.imageUrl != null) {
+          enrichedItems.add(it);
+          continue;
+        }
+        CartItem? positionalMatch;
+        if (i < _cart.length) {
+          final candidate = _cart[i];
+          if ((it.productId != null && it.productId == candidate.product.id) ||
+              it.productName == candidate.effectiveDisplayName) {
+            positionalMatch = candidate;
+          }
+        }
+        final match = positionalMatch ??
+            (it.productId != null ? cartByProductId[it.productId] : null) ??
+            cartByName[it.productName];
         if (match != null) {
-          return QuoteItem(
+          enrichedItems.add(QuoteItem(
             productId: it.productId ?? match.product.id,
             productName: it.productName,
             customDetails: it.customDetails ?? match.customDetails,
@@ -259,10 +283,11 @@ class QuoteProvider extends ChangeNotifier {
             subtotal: it.subtotal,
             product: it.product ?? match.product,
             imageUrl: it.imageUrl ?? match.product.imageUrl,
-          );
+          ));
+        } else {
+          enrichedItems.add(it);
         }
-        return it;
-      }).toList();
+      }
 
       final enrichedQuote = Quote(
         id: quote.id,

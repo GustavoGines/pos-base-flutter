@@ -37,10 +37,11 @@ class _ReportsScreenState extends State<ReportsScreen>
     super.initState();
     final settingsProv = context.read<SettingsProvider>();
     final features = settingsProv.features;
-    final isResponsableInscripto = settingsProv.settings?.isResponsableInscripto ?? false;
+    final showVatTab = (settingsProv.settings?.isResponsableInscripto ?? false) ||
+        (settingsProv.settings?.demoModeActive ?? false);
     _currentTabCount = _calculateTabCount(
       features,
-      isResponsableInscripto: isResponsableInscripto,
+      isResponsableInscripto: showVatTab,
     );
 
     _tabController = TabController(length: _currentTabCount, vsync: this);
@@ -69,10 +70,11 @@ class _ReportsScreenState extends State<ReportsScreen>
     super.didChangeDependencies();
     final settingsProv = context.watch<SettingsProvider>();
     final features = settingsProv.features;
-    final isResponsableInscripto = settingsProv.settings?.isResponsableInscripto ?? false;
+    final showVatTab = (settingsProv.settings?.isResponsableInscripto ?? false) ||
+        (settingsProv.settings?.demoModeActive ?? false);
     final newCount = _calculateTabCount(
       features,
-      isResponsableInscripto: isResponsableInscripto,
+      isResponsableInscripto: showVatTab,
     );
     if (newCount != _currentTabCount) {
       _currentTabCount = newCount;
@@ -141,7 +143,9 @@ class _ReportsScreenState extends State<ReportsScreen>
   Widget build(BuildContext context) {
     final settingsProv = context.watch<SettingsProvider>();
     final features = settingsProv.features;
-    final isResponsableInscripto = settingsProv.settings?.isResponsableInscripto ?? false;
+    final isResponsableInscripto =
+        (settingsProv.settings?.isResponsableInscripto ?? false) ||
+            (settingsProv.settings?.demoModeActive ?? false);
     final hasExpenses = features.expenses;
     final hasInternalConsumption = features.currentAccounts;
     final hasMultiRubro = features.multiRubro;
@@ -1420,14 +1424,36 @@ class _MonthlyBalanceTab extends StatefulWidget {
 }
 
 class _MonthlyBalanceTabState extends State<_MonthlyBalanceTab> {
+  bool? _lastKnownHasExpenses;
+
   @override
   void initState() {
     super.initState();
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (widget.provider.balanceMonths.isEmpty) {
+      if (!mounted) return;
+      final hasExpenses = context.read<SettingsProvider>().features.expenses;
+      final loadedInclusion = widget.provider.balanceExpensesIncluded;
+      if (widget.provider.balanceMonths.isEmpty ||
+          (loadedInclusion != null && loadedInclusion != hasExpenses)) {
         widget.provider.fetchMonthlyBalance();
       }
     });
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final hasExpenses = Provider.of<SettingsProvider>(context).features.expenses;
+    if (_lastKnownHasExpenses != null && _lastKnownHasExpenses != hasExpenses) {
+      _lastKnownHasExpenses = hasExpenses;
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted && !widget.provider.isLoadingBalance) {
+          widget.provider.fetchMonthlyBalance();
+        }
+      });
+    } else {
+      _lastKnownHasExpenses = hasExpenses;
+    }
   }
 
   Future<void> _pickBalanceRange(BuildContext ctx) async {
@@ -1582,18 +1608,36 @@ class _MonthlyBalanceTabState extends State<_MonthlyBalanceTab> {
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    Row(
-                      children: [
-                        Text('Facturación vs Ganancia por Mes',
-                            style: TextStyle(
-                                fontSize: 15,
-                                fontWeight: FontWeight.bold,
-                                color: Colors.blueGrey.shade800)),
-                        const Spacer(),
-                        _BarLegend(color: Colors.indigo.shade400, label: 'Facturación'),
-                        const SizedBox(width: 12),
-                        _BarLegend(color: Colors.green.shade500, label: 'Ganancia'),
-                      ],
+                    SizedBox(
+                      width: double.infinity,
+                      child: Wrap(
+                        alignment: WrapAlignment.spaceBetween,
+                        crossAxisAlignment: WrapCrossAlignment.center,
+                        spacing: 12,
+                        runSpacing: 8,
+                        children: [
+                          Text(
+                              hasExpenses
+                                  ? 'Facturación vs Resultado Neto por Mes'
+                                  : 'Facturación vs Ganancia Bruta por Mes',
+                              style: TextStyle(
+                                  fontSize: 15,
+                                  fontWeight: FontWeight.bold,
+                                  color: Colors.blueGrey.shade800)),
+                          Wrap(
+                            spacing: 12,
+                            runSpacing: 6,
+                            crossAxisAlignment: WrapCrossAlignment.center,
+                            children: [
+                              _BarLegend(color: Colors.indigo.shade400, label: 'Facturación'),
+                              _BarLegend(
+                                color: Colors.green.shade500,
+                                label: hasExpenses ? 'Resultado Neto' : 'Ganancia Bruta',
+                              ),
+                            ],
+                          ),
+                        ],
+                      ),
                     ),
                     const SizedBox(height: 24),
                     SizedBox(
@@ -1664,7 +1708,11 @@ class _MonthlyBalanceTabState extends State<_MonthlyBalanceTab> {
                                 final idx = entry.key;
                                 final m = entry.value;
                                 final rev = double.tryParse(m['total_revenue'].toString()) ?? 0;
-                                final profit = double.tryParse(m['total_profit'].toString()) ?? 0;
+                                final profit = hasExpenses
+                                    ? (double.tryParse(m['total_profit'].toString()) ?? 0)
+                                    : (double.tryParse(
+                                            (m['gross_profit'] ?? m['total_profit']).toString()) ??
+                                        0);
                                 return BarChartGroupData(
                                   x: idx,
                                   barRods: [
@@ -1697,8 +1745,10 @@ class _MonthlyBalanceTabState extends State<_MonthlyBalanceTab> {
                                 final m = provider.balanceMonths[groupIndex];
                                 final label = m['label'].toString();
                                 final isRevenue = rodIndex == 0;
+                                final profitLabel =
+                                    hasExpenses ? 'Resultado Neto' : 'Ganancia Bruta';
                                 return BarTooltipItem(
-                                  '${isRevenue ? "Facturación" : "Ganancia"}\n$label\n\$${rod.toY.toCurrency()}',
+                                  '${isRevenue ? "Facturación" : profitLabel}\n$label\n\$${rod.toY.toCurrency()}',
                                   TextStyle(
                                     color: Colors.white,
                                     fontSize: 11,
@@ -1720,6 +1770,7 @@ class _MonthlyBalanceTabState extends State<_MonthlyBalanceTab> {
 
             // ── KPI Cards del Balance ─────────────────────────────────────────
             Row(
+              crossAxisAlignment: CrossAxisAlignment.start,
               children: [
                 Expanded(
                     child: _HeroCard(
@@ -1733,7 +1784,16 @@ class _MonthlyBalanceTabState extends State<_MonthlyBalanceTab> {
                 Expanded(
                     child: _HeroCard(
                   title: hasExpenses ? 'Egresos Totales' : 'Costo de Mercadería',
-                  value: '\$${provider.balanceTotalCost.toCurrency()}',
+                  value: hasExpenses
+                      ? '\$${provider.balanceTotalOutflows.toCurrency()}'
+                      : '\$${provider.balanceTotalCost.toCurrency()}',
+                  subtitle: hasExpenses
+                      ? (provider.balanceTotalFreightInCost > 0.009
+                          ? 'Mercadería \$${provider.balanceTotalCost.toCurrency()} (incl. \$${provider.balanceTotalFreightInCost.toCurrency()} flete) + Gastos \$${provider.balanceTotalExpenses.toCurrency()}'
+                          : 'Mercadería \$${provider.balanceTotalCost.toCurrency()} + Gastos \$${provider.balanceTotalExpenses.toCurrency()}')
+                      : (provider.balanceTotalFreightInCost > 0.009
+                          ? 'Incl. \$${provider.balanceTotalFreightInCost.toCurrency()} de flete en mercadería vendida'
+                          : null),
                   icon: Icons.shopping_cart_checkout,
                   color: Colors.red.shade600,
                   bgColor: Colors.red.shade50,
@@ -1742,25 +1802,43 @@ class _MonthlyBalanceTabState extends State<_MonthlyBalanceTab> {
                 Expanded(
                     child: _HeroCard(
                   title: 'Ganancia Bruta Real',
-                  value: '\$${(provider.balanceTotalRevenue - provider.balanceTotalCost).toCurrency()}',
+                  value: '\$${provider.balanceGrossProfit.toCurrency()}',
                   icon: Icons.price_check,
                   color: Colors.teal.shade600,
                   bgColor: Colors.teal.shade50,
                 )),
                 const SizedBox(width: 16),
                 Expanded(
-                    child: _HeroCard(
-                  title: 'Flujo de Caja Neto',
-                  value: '\$${provider.balanceTotalProfit.toCurrency()}',
-                  icon: Icons.trending_up,
-                  color: Colors.green.shade600,
-                  bgColor: Colors.green.shade50,
-                )),
+                  child: hasExpenses
+                      ? _HeroCard(
+                          title: 'Resultado Neto',
+                          value: '\$${provider.balanceTotalProfit.toCurrency()}',
+                          subtitle:
+                              'Gastos operativos: \$${provider.balanceTotalExpenses.toCurrency()}',
+                          icon: Icons.trending_up,
+                          color: Colors.green.shade600,
+                          bgColor: Colors.green.shade50,
+                        )
+                      : _LockedBalanceNetCard(
+                          key: const ValueKey(
+                            'monthly_balance_net_profit_locked_card',
+                          ),
+                          onTap: () => PlanUpgradeDialog.show(
+                            context,
+                            featureName:
+                                'Resultado Neto y Gastos Operativos',
+                            description:
+                                'Registrá alquileres, servicios y sueldos en Gastos PRO para calcular automáticamente tu Resultado Neto real mes a mes.',
+                          ),
+                        ),
+                ),
                 const SizedBox(width: 16),
                 Expanded(
                     child: _HeroCard(
-                  title: 'Margen Promedio',
-                  value: '${provider.balanceAvgMargin.toStringAsFixed(1)}%',
+                  title: hasExpenses ? 'Margen Neto' : 'Margen Bruto',
+                  value: hasExpenses
+                      ? '${provider.balanceAvgMargin.toStringAsFixed(1)}%'
+                      : '${provider.balanceAvgGrossMargin.toStringAsFixed(1)}%',
                   icon: Icons.pie_chart,
                   color: Colors.purple.shade600,
                   bgColor: Colors.purple.shade50,
@@ -1768,42 +1846,111 @@ class _MonthlyBalanceTabState extends State<_MonthlyBalanceTab> {
               ],
             ),
           ],
-          if (!provider.isLoadingBalance && !hasExpenses) ...[
-            const SizedBox(height: 12),
-            InkWell(
-              key: const ValueKey('monthly_balance_expenses_pro_hint'),
-              borderRadius: BorderRadius.circular(10),
-              onTap: () => PlanUpgradeDialog.show(
-                context,
-                featureName: 'Gastos Operativos y Análisis de Egresos',
-                description:
-                    'Registrá alquileres, sueldos y servicios en Gastos PRO para descontarlos automáticamente en el Balance Mensual.',
-              ),
-              child: Container(
-                padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
-                decoration: BoxDecoration(
-                  color: Colors.amber.shade50.withValues(alpha: 0.6),
-                  borderRadius: BorderRadius.circular(10),
-                  border: Border.all(color: Colors.amber.shade200),
-                ),
-                child: Row(
-                  children: [
-                    Icon(Icons.lock_outline_rounded, size: 16, color: Colors.amber.shade900),
-                    const SizedBox(width: 8),
-                    Expanded(
-                      child: Text(
-                        'En Plan Básico este balance contempla Ventas, Costos y Ganancia Bruta. La deducción automática de Gastos Operativos requiere el módulo Gastos PRO.',
-                        style: TextStyle(fontSize: 12, color: Colors.blueGrey.shade800),
+        ],
+      ),
+    );
+  }
+}
+
+class _LockedBalanceNetCard extends StatelessWidget {
+  final VoidCallback onTap;
+
+  const _LockedBalanceNetCard({
+    super.key,
+    required this.onTap,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    return Card(
+      elevation: 0,
+      color: Colors.amber.shade50.withValues(alpha: 0.45),
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(12),
+        side: BorderSide(color: Colors.amber.shade200),
+      ),
+      child: InkWell(
+        borderRadius: BorderRadius.circular(12),
+        onTap: onTap,
+        child: LayoutBuilder(
+          builder: (context, constraints) {
+            final bool isCompact = constraints.maxWidth < 235;
+            return Padding(
+              padding: EdgeInsets.all(isCompact ? 14 : 20),
+              child: Row(
+                children: [
+                  if (!isCompact) ...[
+                    Container(
+                      padding: const EdgeInsets.all(14),
+                      decoration: BoxDecoration(
+                        color: Colors.amber.shade100.withValues(alpha: 0.7),
+                        shape: BoxShape.circle,
+                      ),
+                      child: Icon(
+                        Icons.lock_outline_rounded,
+                        color: Colors.amber.shade900,
+                        size: 26,
                       ),
                     ),
-                    const SizedBox(width: 8),
-                    const _ProPillBadge(label: 'GASTOS PRO'),
+                    const SizedBox(width: 14),
                   ],
-                ),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Wrap(
+                          spacing: 6,
+                          runSpacing: 4,
+                          crossAxisAlignment: WrapCrossAlignment.center,
+                          children: [
+                            if (isCompact)
+                              Icon(
+                                Icons.lock_outline_rounded,
+                                size: 15,
+                                color: Colors.amber.shade900,
+                              ),
+                            Text(
+                              'Resultado Neto',
+                              style: TextStyle(
+                                fontSize: isCompact ? 12 : 13,
+                                fontWeight: FontWeight.w600,
+                                color: Colors.blueGrey.shade700,
+                              ),
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                            ),
+                            const _ProPillBadge(label: 'GASTOS PRO'),
+                          ],
+                        ),
+                        const SizedBox(height: 6),
+                        Text(
+                          'Descuenta Gastos Operativos',
+                          style: TextStyle(
+                            fontSize: isCompact ? 11.5 : 12.5,
+                            fontWeight: FontWeight.w700,
+                            color: Colors.amber.shade900,
+                          ),
+                          maxLines: 2,
+                          overflow: TextOverflow.ellipsis,
+                        ),
+                        const SizedBox(height: 2),
+                        Text(
+                          'Tocá para ver cómo activarlo',
+                          style: TextStyle(
+                            fontSize: 11,
+                            color: Colors.blueGrey.shade600,
+                          ),
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                        ),
+                      ],
+                    ),
+                  ),
+                ],
               ),
-            ),
-          ],
-        ],
+            );
+          },
+        ),
       ),
     );
   }
@@ -1817,6 +1964,7 @@ class _BarLegend extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return Row(
+      mainAxisSize: MainAxisSize.min,
       children: [
         Container(width: 12, height: 12, decoration: BoxDecoration(color: color, borderRadius: BorderRadius.circular(2))),
         const SizedBox(width: 4),

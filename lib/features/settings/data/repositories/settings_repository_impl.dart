@@ -156,6 +156,17 @@ class SettingsRepositoryImpl implements SettingsRepository {
   }
 
   @override
+  Future<Map<String, dynamic>> prepareCleanTrialEnvironment({
+    required String adminPin,
+    required String confirmationText,
+  }) async {
+    return await remoteDataSource.prepareCleanTrialEnvironment(
+      adminPin: adminPin,
+      confirmationText: confirmationText,
+    );
+  }
+
+  @override
   void updateBaseUrl(String newUrl) {
     if (remoteDataSource is SettingsRemoteDataSourceImpl) {
       (remoteDataSource as SettingsRemoteDataSourceImpl).updateBaseUrl(newUrl);

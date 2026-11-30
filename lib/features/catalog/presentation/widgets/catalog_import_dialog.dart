@@ -42,6 +42,7 @@ class _CatalogImportDialogState extends State<CatalogImportDialog> {
   Uint8List? _selectedFileBytes;
   int? _selectedSupplierId;
   final TextEditingController _marginCtrl = TextEditingController();
+  final TextEditingController _freightPercentCtrl = TextEditingController();
 
   @override
   void initState() {
@@ -87,6 +88,7 @@ class _CatalogImportDialogState extends State<CatalogImportDialog> {
   @override
   void dispose() {
     _marginCtrl.dispose();
+    _freightPercentCtrl.dispose();
     super.dispose();
   }
 
@@ -194,6 +196,20 @@ class _CatalogImportDialogState extends State<CatalogImportDialog> {
       return;
     }
 
+    final rawFreightPct = _freightPercentCtrl.text.trim().replaceAll(',', '.');
+    final parsedFreightPct =
+        rawFreightPct.isEmpty ? null : double.tryParse(rawFreightPct);
+    if (rawFreightPct.isNotEmpty &&
+        (parsedFreightPct == null ||
+            parsedFreightPct < 0 ||
+            parsedFreightPct > 500)) {
+      SnackBarService.error(
+        context,
+        'Ingresá un porcentaje de flete válido (entre 0% y 500%).',
+      );
+      return;
+    }
+
     setState(() => _isLoading = true);
     try {
       final provider = context.read<CatalogProvider>();
@@ -202,6 +218,7 @@ class _CatalogImportDialogState extends State<CatalogImportDialog> {
         filename: _selectedFilename!,
         defaultSupplierId: _selectedSupplierId,
         defaultMarginPercent: parsedMargin,
+        freightPercent: parsedFreightPct,
       );
       
       if (mounted) {
@@ -383,20 +400,47 @@ class _CatalogImportDialogState extends State<CatalogImportDialog> {
               ),
               const SizedBox(height: 12),
             ],
-            TextFormField(
-              key: const ValueKey('import_default_margin_field'),
-              controller: _marginCtrl,
-              enabled: !_isLoading,
-              decoration: const InputDecoration(
-                labelText: '% Margen por defecto (Opcional)',
-                helperText:
-                    'Si una fila trae Costo sin Precio Venta, calcula PVP = Costo × (1 + %)',
-                prefixIcon: Icon(Icons.percent),
-                suffixText: '%',
-                isDense: true,
-              ),
-              keyboardType:
-                  const TextInputType.numberWithOptions(decimal: true),
+            Row(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Expanded(
+                  child: TextFormField(
+                    key: const ValueKey('import_freight_percent_field'),
+                    controller: _freightPercentCtrl,
+                    enabled: !_isLoading,
+                    decoration: const InputDecoration(
+                      labelText: '+% Flete / Logística sobre Costos (Opc.)',
+                      helperText:
+                          'Ej. 7%: suma el flete a cada Costo antes de calcular PVP',
+                      helperMaxLines: 2,
+                      prefixIcon: Icon(Icons.local_shipping_outlined),
+                      suffixText: '%',
+                      isDense: true,
+                    ),
+                    keyboardType:
+                        const TextInputType.numberWithOptions(decimal: true),
+                  ),
+                ),
+                const SizedBox(width: 10),
+                Expanded(
+                  child: TextFormField(
+                    key: const ValueKey('import_default_margin_field'),
+                    controller: _marginCtrl,
+                    enabled: !_isLoading,
+                    decoration: const InputDecoration(
+                      labelText: '% Margen por defecto (Opc.)',
+                      helperText:
+                          'Si una fila trae Costo sin PVP, calcula PVP = Costo × (1 + %)',
+                      helperMaxLines: 2,
+                      prefixIcon: Icon(Icons.percent),
+                      suffixText: '%',
+                      isDense: true,
+                    ),
+                    keyboardType:
+                        const TextInputType.numberWithOptions(decimal: true),
+                  ),
+                ),
+              ],
             ),
             const SizedBox(height: 16),
             InkWell(

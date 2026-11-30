@@ -1,5 +1,6 @@
 import 'package:frontend_desktop/features/catalog/domain/entities/product.dart';
 import '../services/product_pricing_calculator.dart';
+import '../services/supplier_freight_calculator.dart';
 
 export '../services/product_pricing_calculator.dart'
     show
@@ -8,6 +9,12 @@ export '../services/product_pricing_calculator.dart'
         DiscountTierOnOffersMode,
         CalculatedProductPrice,
         ProductPricingCalculator;
+export '../services/supplier_freight_calculator.dart'
+    show
+        SupplierFreightInputMode,
+        SupplierFreightPriceImpact,
+        SupplierLineFreightResult,
+        SupplierFreightCalculator;
 
 class CartItem {
   Product product;
@@ -35,6 +42,11 @@ class CartItem {
   int? batchId; // Lote explícito escaneado en mostrador (ej. etiqueta térmica L#<id>)
   String? batchCode; // Código legible del lote escaneado
   String? batchExpirationDate; // Vencimiento YYYY-MM-DD del lote escaneado
+  double? supplierFreightPerUnit; // Costo unitario de flete de proveedor aplicado en esta línea
+  SupplierFreightInputMode? supplierFreightInputMode;
+  double? supplierFreightInputValue;
+  SupplierFreightPriceImpact? supplierFreightPriceImpact;
+  double? globalSupplierFreightPerUnit; // Flete global prorrateado desde Cobrar (temporal)
 
   CartItem({
     required this.product,
@@ -62,7 +74,23 @@ class CartItem {
     this.batchId,
     this.batchCode,
     this.batchExpirationDate,
+    this.supplierFreightPerUnit,
+    this.supplierFreightInputMode,
+    this.supplierFreightInputValue,
+    this.supplierFreightPriceImpact,
+    this.globalSupplierFreightPerUnit,
   });
+
+  /// Flete total por unidad acumulado (línea `Ctrl+E` + prorrateo global `Cobrar`)
+  double get totalSupplierFreightPerUnit =>
+      (supplierFreightPerUnit ?? 0.0) + (globalSupplierFreightPerUnit ?? 0.0);
+
+  /// Indica si la línea tiene un recargo de flete de proveedor aplicado en `Ctrl+E`
+  bool get hasSupplierFreight =>
+      supplierFreightPerUnit != null && supplierFreightPerUnit! > 0.004;
+
+  /// Indica si la línea tiene cualquier flete de proveedor (individual o global)
+  bool get hasAnySupplierFreight => totalSupplierFreightPerUnit > 0.004;
 
   /// Costo unitario efectivo en esta venta (respeta override manual si existe)
   double get effectiveCostPrice => manualCostPrice ?? product.costPrice;
@@ -123,9 +151,17 @@ class CartItem {
           cleanBarcode != null &&
           cleanBarcode.isNotEmpty)
         'barcode': cleanBarcode,
-      'cost_price': effectiveCostPrice,
+      'cost_price': saveToCatalog &&
+              globalSupplierFreightPerUnit != null &&
+              globalSupplierFreightPerUnit! > 0.004
+          ? (effectiveCostPrice - globalSupplierFreightPerUnit!)
+              .clamp(0.0, double.infinity)
+          : effectiveCostPrice,
       if (manualCostPrice != null && !isTemporary && !isUnregisteredProduct)
         'custom_cost_price': manualCostPrice,
+      if (totalSupplierFreightPerUnit > 0.004)
+        'supplier_freight_per_unit':
+            double.parse(totalSupplierFreightPerUnit.toStringAsFixed(2)),
       if (isTemporary || isUnregisteredProduct || saveToCatalog || hasManualIvaOverride)
         'iva_rate': product.ivaRate,
       'is_combo': product.isCombo,

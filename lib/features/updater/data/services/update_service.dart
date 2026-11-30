@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
 import 'package:flutter/foundation.dart';
 import 'package:http/http.dart' as http;
 import 'package:package_info_plus/package_info_plus.dart';
@@ -10,6 +11,16 @@ import '../models/update_info.dart';
 class UpdateCheckResult {
   final UpdateInfo? frontendUpdate;
   final UpdateInfo? backendUpdate;
+  /// Solo informativo cuando esta PC es una Caja Secundaria LAN y el Servidor Principal
+  /// remoto aún está en una versión menor: conserva la versión/novedades sin exponer URL
+  /// de descarga ni habilitar `backendUpdate` / `frontendUpdate` en esta terminal.
+  final UpdateInfo? remoteBackendPendingInfo;
+  final String? remoteServerHost;
+  final String currentRemoteBackendVersion;
+  final bool remoteServerVersionVerified;
+  final bool isSecondaryLanTerminal;
+  final bool waitingForMainServerUpdate;
+  final String? heldFrontendVersion;
   final String channel;
   final bool serverChecked;
   final String currentFrontendVersion;
@@ -17,6 +28,13 @@ class UpdateCheckResult {
   UpdateCheckResult({
     this.frontendUpdate,
     this.backendUpdate,
+    this.remoteBackendPendingInfo,
+    this.remoteServerHost,
+    this.currentRemoteBackendVersion = '',
+    this.remoteServerVersionVerified = true,
+    this.isSecondaryLanTerminal = false,
+    this.waitingForMainServerUpdate = false,
+    this.heldFrontendVersion,
     this.channel = 'stable',
     this.serverChecked = true,
     this.currentFrontendVersion = '',
@@ -26,6 +44,8 @@ class UpdateCheckResult {
   bool get isBeta => channel.toLowerCase() == 'beta';
   UpdateInfo? get primaryUpdate => frontendUpdate ?? backendUpdate;
   String? get targetVersion => primaryUpdate?.version;
+  String? get waitingMainServerTargetVersion =>
+      waitingForMainServerUpdate ? remoteBackendPendingInfo?.version : null;
   bool get canAutoUpdate =>
       hasAny &&
       (frontendUpdate?.canAutoUpdate ?? true) &&
@@ -41,6 +61,33 @@ class UpdateCheckResult {
       hasAny && !canAutoUpdate && otaBlockReason == 'lifetime_upgrade_required';
   bool get isFullSystemUpdate =>
       frontendUpdate != null && backendUpdate != null && canAutoUpdate;
+  bool get hasRemoteBackendPendingNotice =>
+      isSecondaryLanTerminal &&
+      (waitingForMainServerUpdate || remoteBackendPendingInfo != null);
+  String? get remoteBackendNotice {
+    if (!hasRemoteBackendPendingNotice || remoteBackendPendingInfo == null) {
+      return null;
+    }
+    final hostLabel =
+        (remoteServerHost != null && remoteServerHost!.trim().isNotEmpty)
+            ? remoteServerHost!.trim()
+            : 'PC Principal';
+    final targetVer = remoteBackendPendingInfo!.version;
+    if (!remoteServerVersionVerified) {
+      return 'Hay una actualización v$targetVer disponible, pero no se pudo verificar la versión actual del Servidor Principal ($hostLabel). '
+          'Verificá que la PC Principal esté encendida y actualizada antes de actualizar esta Caja.';
+    }
+    final currentRemoteLabel = currentRemoteBackendVersion.isNotEmpty &&
+            currentRemoteBackendVersion != '0.0.0'
+        ? ' (actual v$currentRemoteBackendVersion)'
+        : '';
+    if (heldFrontendVersion != null && heldFrontendVersion!.isNotEmpty) {
+      return 'Nueva versión v$targetVer disponible. Primero debés actualizar la PC Servidor Principal ($hostLabel$currentRemoteLabel); '
+          'apenas finalice, esta Caja habilitará automáticamente su actualización.';
+    }
+    return 'Esta Caja está al día${currentFrontendVersion.isNotEmpty ? " (v$currentFrontendVersion)" : ""}. '
+        'El Servidor Principal ($hostLabel$currentRemoteLabel) tiene pendiente actualizarse a v$targetVer directamente desde esa PC.';
+  }
 }
 
 class UpdateService {
@@ -48,6 +95,43 @@ class UpdateService {
   static final UpdateService _instance = UpdateService._internal();
   factory UpdateService() => _instance;
   static UpdateService get instance => _instance;
+
+  /// Determina si la URL de la API (`pos_api`) apunta a ESTA misma computadora
+  /// (`localhost`, `127.0.0.1`, `::1` o cualquiera de las direcciones IPv4/IPv6
+  /// de las interfaces de red locales de esta máquina).
+  static Future<bool> doesApiUrlPointToThisMachine(String apiUrl) async {
+    if (!kIsWeb && Platform.isAndroid) {
+      return false;
+    }
+    try {
+      final uri = Uri.parse(apiUrl.trim());
+      final host = uri.host.trim().toLowerCase();
+      if (host.isEmpty) return true;
+      if (host == 'localhost' || host == '127.0.0.1' || host == '::1') {
+        return true;
+      }
+
+      // Si no es una IP privada LAN (ej. túnel Cloudflare remoto), no es local
+      if (!AppConfig.isPrivateLanIpUrl(apiUrl)) {
+        return false;
+      }
+
+      final interfaces = await NetworkInterface.list(
+        includeLoopback: true,
+        type: InternetAddressType.any,
+      );
+      for (final iface in interfaces) {
+        for (final addr in iface.addresses) {
+          if (addr.address.trim().toLowerCase() == host) {
+            return true;
+          }
+        }
+      }
+      return false;
+    } catch (_) {
+      return true;
+    }
+  }
 
   /// Notificador global reactivo para mostrar la alerta en la barra de navegación.
   static final ValueNotifier<UpdateCheckResult?> updateNotifier =
@@ -73,6 +157,7 @@ class UpdateService {
 
   http.Client? _testHttpClient;
   Future<String> Function()? _testFrontendVersionProvider;
+  Future<bool> Function(String apiUrl)? _testIsLocalMachineChecker;
   bool _forceAllowInDebugForTest = false;
 
   bool get isPeriodicCheckActive => _pollingTimer?.isActive == true;
@@ -81,10 +166,12 @@ class UpdateService {
   void configureForTesting({
     http.Client? httpClient,
     Future<String> Function()? frontendVersionProvider,
+    Future<bool> Function(String apiUrl)? isLocalMachineChecker,
     bool forceAllowInDebug = false,
   }) {
     _testHttpClient = httpClient;
     _testFrontendVersionProvider = frontendVersionProvider;
+    _testIsLocalMachineChecker = isLocalMachineChecker;
     _forceAllowInDebugForTest = forceAllowInDebug;
   }
 
@@ -95,12 +182,26 @@ class UpdateService {
     _activeChecksCount = 0;
     _testHttpClient = null;
     _testFrontendVersionProvider = null;
+    _testIsLocalMachineChecker = null;
     _forceAllowInDebugForTest = false;
     updateNotifier.value = null;
     channelNotifier.value = 'stable';
     isCheckingNotifier.value = false;
     isSwitchingChannelNotifier.value = false;
     dismissedUpgradeVersionNotifier.value = null;
+  }
+
+  Future<bool> _resolveIsLocalMachine(
+    String apiUrl,
+    SharedPreferences prefs,
+  ) async {
+    if (_testIsLocalMachineChecker != null) {
+      return await _testIsLocalMachineChecker!(apiUrl);
+    }
+    if (_testHttpClient != null && !prefs.containsKey('pos_api')) {
+      return true;
+    }
+    return await doesApiUrlPointToThisMachine(apiUrl);
   }
 
   /// Guarda en SharedPreferences la versión comercial cuyo badge fue ocultado en la barra superior.
@@ -176,6 +277,7 @@ class UpdateService {
     Duration interval = const Duration(minutes: 45),
     bool allowInDebug = false,
   }) {
+    if (!kIsWeb && Platform.isAndroid && _testHttpClient == null) return;
     if (_pollingTimer?.isActive == true) return;
     _pollingTimer = Timer.periodic(interval, (_) {
       if (kDebugMode && !allowInDebug && !_forceAllowInDebugForTest) return;
@@ -218,6 +320,23 @@ class UpdateService {
           prefs.getString('dismissed_upgrade_version');
     }
 
+    if (!kIsWeb && Platform.isAndroid && _testHttpClient == null) {
+      final result = UpdateCheckResult(
+        channel: updateChannel,
+        serverChecked: false,
+      );
+      if (myGen == _checkGeneration) {
+        updateNotifier.value = result;
+        if (_activeChecksCount == 0) {
+          isCheckingNotifier.value = false;
+        }
+        if (isChannelSwitch) {
+          isSwitchingChannelNotifier.value = false;
+        }
+      }
+      return result;
+    }
+
     if (kDebugMode && !allowInDebug && !_forceAllowInDebugForTest) {
       final result = UpdateCheckResult(channel: updateChannel);
       if (myGen == _checkGeneration) {
@@ -242,6 +361,12 @@ class UpdateService {
 
     UpdateInfo? frontendUpdate;
     UpdateInfo? backendUpdate;
+    UpdateInfo? remoteBackendPendingInfo;
+    String? remoteServerHost;
+    String? heldFrontendVersion;
+    String currentBackendVersion = '0.0.0';
+    bool localVersionCheckSucceeded = false;
+    bool isSecondaryLanTerminal = false;
     bool anyServerCheckSucceeded = false;
     String resolvedFrontendVersion = '';
     final serverTimeout =
@@ -262,14 +387,20 @@ class UpdateService {
         if (otaToken.isNotEmpty) 'X-Ota-Token': otaToken,
       };
 
+      final currentApiUrl = prefs.getString('pos_api') ?? AppConfig.kApiBaseUrl;
+      final isLocalServerMachine =
+          await _resolveIsLocalMachine(currentApiUrl, prefs);
+      isSecondaryLanTerminal = !isLocalServerMachine;
+      if (isSecondaryLanTerminal) {
+        remoteServerHost = Uri.tryParse(currentApiUrl.trim())?.host;
+      }
+
       // 0. Obtener versión REAL del backend local (Single Source of Truth).
       // IMPORTANTE: si /version-check falla (timeout, URL incorrecta, etc.)
       // usamos '0.0.0' como fallback —nunca el valor cacheado en SharedPrefs—
       // para evitar que un entorno cambiado bloquee silenciosamente la detección.
-      String currentBackendVersion = '0.0.0';
       String? localBackendVendorHash;
       try {
-        final currentApiUrl = prefs.getString('pos_api') ?? AppConfig.kApiBaseUrl;
         final localBackendUri = Uri.parse(
           '$currentApiUrl/version-check?t=${DateTime.now().millisecondsSinceEpoch}',
         );
@@ -281,20 +412,36 @@ class UpdateService {
           final localData = json.decode(localResponse.body);
           currentBackendVersion = localData['version'] ?? '0.0.0';
           localBackendVendorHash = localData['vendor_hash']?.toString();
+          localVersionCheckSucceeded = true;
         } else {
           // Si el servidor responde pero hay error (500, 404), usamos 0.0.0 para permitir que el OTA lo repare.
           currentBackendVersion = '0.0.0';
         }
       } on TimeoutException {
-        // Laragon o la red no ha arrancado todavía
+        // Laragon o el servidor principal en LAN no respondió a tiempo
         if (throwErrors) {
+          final hostSuffix =
+              (remoteServerHost != null && remoteServerHost.trim().isNotEmpty)
+                  ? ' (${remoteServerHost.trim()})'
+                  : '';
           throw Exception(
-              'El servidor local está apagado o iniciando (Timeout).');
+            isSecondaryLanTerminal
+                ? 'El servidor principal$hostSuffix está apagado o iniciando (Timeout).'
+                : 'El servidor local está apagado o iniciando (Timeout).',
+          );
         }
       } catch (e) {
         // Conexión rechazada (SocketException), etc.
         if (throwErrors) {
-          throw Exception('El servidor local está apagado o inaccesible.');
+          final hostSuffix =
+              (remoteServerHost != null && remoteServerHost.trim().isNotEmpty)
+                  ? ' (${remoteServerHost.trim()})'
+                  : '';
+          throw Exception(
+            isSecondaryLanTerminal
+                ? 'El servidor principal$hostSuffix está apagado o inaccesible.'
+                : 'El servidor local está apagado o inaccesible.',
+          );
         }
       }
 
@@ -303,12 +450,13 @@ class UpdateService {
             UpdateCheckResult(channel: updateChannel, serverChecked: false);
       }
 
-      // 1. Chequeo de Backend
+      // 1. Chequeo de Backend (incluye current_frontend_version para rescate anti-split-brain OTA-01)
       final backendUri =
           Uri.parse('${AppConfig.kLicenseServerUrl}/api/check-update').replace(
         queryParameters: {
           'component': 'backend',
           'current_version': currentBackendVersion,
+          'current_frontend_version': currentFrontendVersion,
           'channel': updateChannel,
         },
       );
@@ -330,11 +478,27 @@ class UpdateService {
         if (data['success'] == true &&
             data['update_available'] == true &&
             data['data'] != null) {
-          backendUpdate = UpdateInfo.fromJson(
+          final parsedBackend = UpdateInfo.fromJson(
             Map<String, dynamic>.from(data['data'] as Map),
             component: 'backend',
             localVendorHash: localBackendVendorHash,
           );
+          if (isSecondaryLanTerminal) {
+            // OTA-02: En Caja Secundaria LAN jamás exponer backendUpdate instalable
+            // ni habilitar descarga local de servidor; conservar solo dato informativo.
+            remoteBackendPendingInfo = UpdateInfo(
+              version: parsedBackend.version,
+              downloadUrl: '',
+              changelog: parsedBackend.changelog,
+              isCritical: false,
+              component: 'backend',
+              canAutoUpdate: false,
+              otaBlockReason: 'secondary_lan_terminal',
+              isFreeForLifetime: parsedBackend.isFreeForLifetime,
+            );
+          } else {
+            backendUpdate = parsedBackend;
+          }
         }
       }
 
@@ -365,10 +529,19 @@ class UpdateService {
         if (data['success'] == true &&
             data['update_available'] == true &&
             data['data'] != null) {
-          frontendUpdate = UpdateInfo.fromJson(
+          final parsedFrontend = UpdateInfo.fromJson(
             Map<String, dynamic>.from(data['data'] as Map),
             component: 'frontend',
           );
+          if (isSecondaryLanTerminal && remoteBackendPendingInfo != null) {
+            // OTA-02 (Server-First): Mientras la PC Principal tenga un backendUpdate
+            // pendiente, tampoco habilitamos frontendUpdate en la Caja Secundaria para
+            // que ningún cajero pueda adelantar la terminal secundaria antes que el servidor.
+            heldFrontendVersion = parsedFrontend.version;
+            frontendUpdate = null;
+          } else {
+            frontendUpdate = parsedFrontend;
+          }
         }
       }
     } on TimeoutException {
@@ -397,9 +570,19 @@ class UpdateService {
           UpdateCheckResult(channel: updateChannel, serverChecked: false);
     }
 
+    final bool waitingForMainServerUpdate =
+        isSecondaryLanTerminal && remoteBackendPendingInfo != null;
+
     final result = UpdateCheckResult(
       frontendUpdate: frontendUpdate,
       backendUpdate: backendUpdate,
+      remoteBackendPendingInfo: remoteBackendPendingInfo,
+      remoteServerHost: remoteServerHost,
+      currentRemoteBackendVersion: currentBackendVersion,
+      remoteServerVersionVerified: localVersionCheckSucceeded,
+      isSecondaryLanTerminal: isSecondaryLanTerminal,
+      waitingForMainServerUpdate: waitingForMainServerUpdate,
+      heldFrontendVersion: heldFrontendVersion,
       channel: updateChannel,
       serverChecked: anyServerCheckSucceeded,
       currentFrontendVersion: resolvedFrontendVersion,
