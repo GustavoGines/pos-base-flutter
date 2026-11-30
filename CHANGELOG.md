@@ -2,6 +2,12 @@
 Todos los cambios notables de la aplicación de caja (Flutter/Windows/Android) están documentados aquí.
 
 
+## [2.2.4] - 2026-11-30
+### Blindaje Integral del Puente OTA (`v1.8.5 -> v2.2.4`) en AppData, Licencias Legadas y Updater
+- **Reconciliación de Canal y Preferencias (`com.example -> Dev4U\Caja4U`):** Sincronización determinista de `update_channel`, `pos_api` y `backend_install_path` desde instalaciones `v1.8.5` incluso si existía configuración previa en `Dev4U\Caja4U`, más fallback automático `stable -> beta` en Fase 2 cuando el paquete coincide con el Frontend recién instalado.
+- **Interoperabilidad de Licencia contra Servidores `v1.8.5`:** Derivación local bajo demanda de `X-Ota-Token` (`SHA-256`) a partir de `license_key` cruda cuando el servidor local aún no emite `license_ota_token` y supresión de sincronizaciones redundantes `POST /api/settings/license/sync` hasta finalizar la migración del Backend.
+- **Instancia Única Win32 y Relanzamiento Limpio en `updater.exe`:** Guard de instancia única con foco automático de ventana en Windows, cierre garantizado tras 5s (`taskkill /F /IM Sistema_POS.exe`), limpieza recursiva de archivos residuales `.bak-*` y relanzamiento en contexto de usuario estándar vía `explorer.exe`.
+
 ## [2.2.3] - 2026-11-30
 ### Continuación Automática Manos Libres en Actualización Integral (`v1.8.5 -> v2.2.3`)
 - **Disparo Automático de Fase 2 sin Clic Manual:** Al reabrir la aplicación tras actualizar el Frontend, la PC Servidor Principal inicia de inmediato y sin intervención manual la descarga, migración de Base de Datos y actualización de tareas del Servidor Local con auto-cierre al finalizar, guardia anti-bucle ante cortes de red o cancelación de UAC, reintentos automáticos frente a hipos `HTTP 500` de `v1.8.5` y aviso pasivo limpio en Cajas Secundarias LAN.

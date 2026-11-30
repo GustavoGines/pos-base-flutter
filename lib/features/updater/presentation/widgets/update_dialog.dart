@@ -491,7 +491,11 @@ class _UpdateDialogState extends State<UpdateDialog> {
 
           await prefs.setString('backend_version', widget.updateInfo.version);
           await prefs.remove(UpdateService.kPendingBackendOtaTargetPrefKey);
+          await prefs.remove(UpdateService.kPendingBackendOtaChannelHintPrefKey);
           await _clearPendingState(installPath);
+          try {
+            if (resultFile.existsSync()) resultFile.deleteSync();
+          } catch (_) {}
           unawaited(UpdateService().checkUpdate(throwErrors: false));
         }
 

@@ -289,16 +289,16 @@ void main(List<String> args) async {
               newManifestBytes: stats.newManifestBytes,
               log: log,
             );
+            cleanupResidualOtaBackupFiles(targetDir, log: log);
 
             // Si el cliente saltó desde v1.8.5 (donde la Fase 1 de frontend corrió con el updater viejo),
-            // asegurar en Fase 2 que el acceso directo del Escritorio se actualice a Caja4U.
+            // aprovechamos la elevación UAC de Fase 2 para limpiar cualquier .bak-* residual en
+            // C:\Program Files\Sistema POS\ y reconciliar preferencias/accesos directos Caja4U.
             try {
               final frontendInstallDir = File(Platform.resolvedExecutable).parent;
-              final markerInFrontend =
-                  File(p.join(frontendInstallDir.path, '.branding_caja4u_migrated'));
               if (File(p.join(frontendInstallDir.path, 'Sistema_POS.exe'))
-                      .existsSync() &&
-                  !markerInFrontend.existsSync()) {
+                  .existsSync()) {
+                cleanupResidualOtaBackupFiles(frontendInstallDir.path, log: log);
                 _migrateBrandingAndPrefs(frontendInstallDir.path, log);
               }
             } catch (_) {}
@@ -333,31 +333,17 @@ void main(List<String> args) async {
         forceFlush: true);
     exit(backendSuccess ? 0 : 1);
   } else if (component == 'frontend') {
-    // FRONTEND: No toca las tareas en segundo plano del servidor (salvo migración única de branding).
-    log.log('Esperando a que Sistema_POS.exe libere el lock de archivo...');
+    // FRONTEND: Espera hasta 5s de cierre limpio; si quedan instancias abiertas de Sistema_POS.exe
+    // bloqueando binarios/DLLs, ejecuta taskkill /F /IM Sistema_POS.exe y espera 1s para liberar handles.
+    log.log('Verificando cierre de instancias de Sistema_POS.exe...');
     final exeFile = File(p.join(targetDir, 'Sistema_POS.exe'));
-    bool isLocked = true;
-    int retries = 0;
-    while (isLocked && retries < 20) {
-      try {
-        if (exeFile.existsSync()) {
-          final f = exeFile.openSync(mode: FileMode.append);
-          f.closeSync();
-        }
-        isLocked = false;
-        log.log('Archivo desbloqueado tras $retries segundo(s).');
-      } catch (_) {
-        await Future.delayed(const Duration(seconds: 1));
-        retries++;
-        if (retries % 5 == 0) {
-          log.log('Aún esperando liberación del exe... ($retries/20 seg)');
-        }
-      }
-    }
-    if (isLocked) {
-      log.log(
-          'Advertencia: El exe sigue bloqueado después de 20s — intentando de todas formas.');
-    }
+    await ensureFrontendProcessStopped(
+      exeFile: exeFile,
+      log: log,
+    );
+
+    // Limpiar basura .bak-* / .ota_bak_* de actualizaciones anteriores antes de extraer
+    cleanupResidualOtaBackupFiles(targetDir, log: log);
 
     log.log('Iniciando lectura del directorio central del ZIP...');
     late final Archive archive;
@@ -428,13 +414,16 @@ void main(List<String> args) async {
           '${stats.filesSkipped} archivos no pudieron extraerse en frontend.');
     }
 
-    // 1. Poda de archivos obsoletos y guardado de manifiesto si la extracción fue exitosa
+    // 1. Poda de archivos obsoletos, limpieza de residuales .bak-* y guardado de manifiesto
+    final String? manifestChannel =
+        extractChannelFromManifestBytes(stats.newManifestBytes);
     if (extractionOk) {
       pruneDeletedFilesAndSaveManifest(
         targetDir: targetDir,
         newManifestBytes: stats.newManifestBytes,
         log: log,
       );
+      cleanupResidualOtaBackupFiles(targetDir, log: log);
     }
 
     // 2. Desbloquear Mark-of-the-Web (SmartScreen) solo si se escribieron binarios (.exe / .dll)
@@ -464,7 +453,7 @@ void main(List<String> args) async {
           'No se escribieron binarios nuevos (.exe/.dll) — Unblock-File omitido.');
     }
 
-    // 3. Migrar preferencias locales y accesos directos (solo si aún no se migró)
+    // 3. Reconciliar preferencias locales y actualizar accesos directos
     _migrateBrandingAndPrefs(targetDir, log);
 
     // 4. Eliminar ZIP
@@ -475,48 +464,24 @@ void main(List<String> args) async {
       log.log('No se pudo eliminar el ZIP: $e');
     }
 
-    // 5. Escribir resultado ANTES de relanzar la app
+    // 5. Escribir resultado ANTES de relanzar la app (incluyendo canal si vino en el manifiesto)
     log.writeResult(extractionOk);
-    _writeOtaResult(targetDir, extractionOk,
-        component: component, version: version);
+    _writeOtaResult(
+      targetDir,
+      extractionOk,
+      component: component,
+      version: version,
+      channel: manifestChannel,
+    );
 
-    // 6. Relanzar la app de forma nativa sin PowerShell:
-    //    - Usa Process.start en modo ProcessStartMode.detached pasando workingDirectory: targetDir.
-    //    - Evita invocar powershell.exe para abrir un .exe recién extraído (reduce falsos positivos
-    //      heurísticos en Avast/AVG Behavior Shield / DeepScreen).
-    //    - Con reintentos por si el antivirus retiene el lock unos instantes tras escribir el nuevo .exe.
+    // 6. Relanzar Sistema_POS.exe des-elevado vía explorer.exe (con fallback directo garantizado)
     final exePath = p.join(targetDir, 'Sistema_POS.exe');
     if (File(exePath).existsSync()) {
-      log.log('Relanzando Sistema_POS.exe...', forceFlush: true);
-      bool relaunched = false;
-      for (int attempt = 1; attempt <= 4; attempt++) {
-        try {
-          await Process.start(
-            exePath,
-            const <String>[],
-            workingDirectory: targetDir,
-            mode: ProcessStartMode.detached,
-            runInShell: false,
-          );
-          relaunched = true;
-          log.log(
-            'Sistema_POS.exe relanzado exitosamente (intento $attempt).',
-            forceFlush: true,
-          );
-          break;
-        } catch (e) {
-          log.log(
-            'Intento $attempt de relanzar Sistema_POS.exe falló: $e',
-            forceFlush: true,
-          );
-        }
-        if (attempt < 4) {
-          await Future.delayed(Duration(seconds: attempt));
-        }
-      }
-      if (!relaunched) {
-        log.err('No se pudo relanzar Sistema_POS.exe tras 4 intentos.');
-      }
+      await relaunchFrontendDeElevated(
+        exePath: exePath,
+        targetDir: targetDir,
+        log: log,
+      );
     } else {
       log.err(
           'No se encontró $exePath — el exe no fue extraído correctamente.');
@@ -529,113 +494,101 @@ void main(List<String> args) async {
 }
 
 /// Escribe ota_result.txt en el directorio destino como JSON.
-/// Formato: {"status":"SUCCESS","version":"1.3.0","component":"frontend"}
+/// Formato: {"status":"SUCCESS","version":"2.2.4","component":"frontend","channel":"beta"}
 void _writeOtaResult(
   String targetDir,
   bool success, {
   String component = 'frontend',
   String version = 'desconocida',
+  String? channel,
 }) {
   try {
-    final json =
-        '{"status":"${success ? 'SUCCESS' : 'FAILED'}","version":"$version","component":"$component"}';
-    File(p.join(targetDir, 'ota_result.txt')).writeAsStringSync(json);
+    final payload = <String, dynamic>{
+      'status': success ? 'SUCCESS' : 'FAILED',
+      'version': version,
+      'component': component,
+      if (channel != null && channel.trim().isNotEmpty) 'channel': channel.trim(),
+    };
+    File(p.join(targetDir, 'ota_result.txt'))
+        .writeAsStringSync(jsonEncode(payload));
   } catch (_) {}
 }
 
-/// Migra las preferencias de usuario desde `com.example\frontend_desktop` hacia `Dev4U\Caja4U`
+/// Reconcilia las preferencias de usuario desde `com.example\frontend_desktop` hacia `Dev4U\Caja4U`
 /// en todos los perfiles de Windows (`C:\Users\*`), y actualiza los accesos directos del Escritorio
 /// Público y de Usuarios (`Sistema POS.lnk` -> `Caja4U.lnk`, `Servidor POS.lnk` -> `Servidor Caja4U.lnk`).
 void _migrateBrandingAndPrefs(String targetDir, OtaLogger log) {
   final markerFile = File(p.join(targetDir, '.branding_caja4u_migrated'));
-  final bool alreadyMigratedPrefs = markerFile.existsSync();
+  final bool alreadyMigratedShortcuts = markerFile.existsSync();
 
-  if (!alreadyMigratedPrefs) {
-    log.log('Iniciando migración de preferencias de usuario a Caja4U...');
+  // A) Reconciliar SIEMPRE shared_preferences.json en todos los perfiles de usuario usando
+  //    `flutter.legacy_prefs_synced_mtime_ms` (incluso si `.branding_caja4u_migrated` ya existe,
+  //    por si el usuario volvió a abrir v1.8.5 o cambió `update_channel` a `beta` antes del OTA).
+  try {
+    final usersDir = Directory(r'C:\Users');
+    if (usersDir.existsSync()) {
+      for (final entity in usersDir.listSync()) {
+        if (entity is! Directory) continue;
+        final legacyFile = File(p.join(
+          entity.path,
+          'AppData',
+          'Roaming',
+          'com.example',
+          'frontend_desktop',
+          'shared_preferences.json',
+        ));
+        if (!legacyFile.existsSync()) continue;
 
-    // A) Migrar shared_preferences.json en todos los perfiles de usuario
-    try {
-      final usersDir = Directory(r'C:\Users');
-      if (usersDir.existsSync()) {
-        const networkAndTerminalKeys = <String>{
-          'flutter.pos_api',
-          'flutter.pos_api_local',
-          'flutter.pos_api_remote',
-          'flutter.backend_install_path',
-          'flutter.assigned_register_id',
-        };
+        final newDir = Directory(p.join(
+          entity.path,
+          'AppData',
+          'Roaming',
+          'Dev4U',
+          'Caja4U',
+        ));
+        final newFile = File(p.join(newDir.path, 'shared_preferences.json'));
 
-        for (final entity in usersDir.listSync()) {
-          if (entity is! Directory) continue;
-          final legacyFile = File(p.join(
-            entity.path,
-            'AppData',
-            'Roaming',
-            'com.example',
-            'frontend_desktop',
-            'shared_preferences.json',
-          ));
-          if (!legacyFile.existsSync()) continue;
+        try {
+          final int legacyMtimeMs =
+              legacyFile.lastModifiedSync().millisecondsSinceEpoch;
+          final legacyDecoded = jsonDecode(legacyFile.readAsStringSync());
+          if (legacyDecoded is! Map<String, dynamic>) continue;
 
-          final newDir = Directory(p.join(
-            entity.path,
-            'AppData',
-            'Roaming',
-            'Dev4U',
-            'Caja4U',
-          ));
-          final newFile = File(p.join(newDir.path, 'shared_preferences.json'));
-
-          try {
-            if (!newFile.existsSync()) {
-              newDir.createSync(recursive: true);
-              legacyFile.copySync(newFile.path);
-              log.log('  ✓ Preferencias copiadas a ${newFile.path}');
-            } else {
-              final legacyMap = jsonDecode(legacyFile.readAsStringSync());
-              final newMap = jsonDecode(newFile.readAsStringSync());
-              if (legacyMap is Map<String, dynamic> &&
-                  newMap is Map<String, dynamic>) {
-                bool changed = false;
-                final bool legacyIsNewer = legacyFile
-                    .lastModifiedSync()
-                    .isAfter(newFile.lastModifiedSync());
-
-                for (final entry in legacyMap.entries) {
-                  final key = entry.key;
-                  final legacyVal = entry.value;
-                  if (!newMap.containsKey(key)) {
-                    newMap[key] = legacyVal;
-                    changed = true;
-                  } else if (networkAndTerminalKeys.contains(key) &&
-                      legacyVal != null) {
-                    final currentNewVal = newMap[key]?.toString() ?? '';
-                    final legacyValStr = legacyVal.toString();
-                    final bool newIsFactoryDefault =
-                        currentNewVal.contains('192.168.1.200');
-                    if (legacyValStr.isNotEmpty &&
-                        currentNewVal != legacyValStr &&
-                        (newIsFactoryDefault || legacyIsNewer)) {
-                      newMap[key] = legacyVal;
-                      changed = true;
-                    }
-                  }
-                }
-                if (changed) {
-                  newFile.writeAsStringSync(jsonEncode(newMap));
-                  log.log('  ✓ Preferencias fusionadas en ${newFile.path}');
-                }
+          if (!newFile.existsSync()) {
+            newDir.createSync(recursive: true);
+            final copyMap = Map<String, dynamic>.from(legacyDecoded);
+            copyMap['flutter.legacy_prefs_synced_mtime_ms'] = legacyMtimeMs;
+            newFile.writeAsStringSync(jsonEncode(copyMap));
+            log.log('  ✓ Preferencias copiadas a ${newFile.path}');
+          } else {
+            final newDecoded = jsonDecode(newFile.readAsStringSync());
+            if (newDecoded is Map<String, dynamic>) {
+              final bool legacyIsNewer = legacyFile
+                  .lastModifiedSync()
+                  .isAfter(newFile.lastModifiedSync());
+              final changed = reconcileLegacyPreferencesMap(
+                legacyMap: legacyDecoded,
+                newMap: newDecoded,
+                legacyMtimeMs: legacyMtimeMs,
+                legacyIsNewer: legacyIsNewer,
+                forceLegacySync: true,
+              );
+              if (changed) {
+                newFile.writeAsStringSync(jsonEncode(newDecoded));
+                log.log('  ✓ Preferencias reconciliadas en ${newFile.path}');
               }
             }
-          } catch (e) {
-            log.log('  Advertencia migrando preferencias en ${entity.path}: $e');
           }
+        } catch (e) {
+          log.log('  Advertencia reconciliando preferencias en ${entity.path}: $e');
         }
       }
-    } catch (e) {
-      log.log('Advertencia escaneando perfiles de usuario: $e');
     }
+  } catch (e) {
+    log.log('Advertencia escaneando perfiles de usuario: $e');
+  }
 
+  if (!alreadyMigratedShortcuts) {
     // Si en esta PC existe instalar_tareas_bg.bat, refrescarlo durante la migración inicial a Caja4U
     // aprovechando el UAC de Frontend (garantiza -RestartCount 999 incluso si ya existían tareas de v1.8.5).
     try {
@@ -746,7 +699,7 @@ ie4uinit.exe -show
 
     if (psResult.exitCode == 0) {
       log.log('  ✓ Accesos directos y caché de íconos actualizados a Caja4U.');
-      if (!alreadyMigratedPrefs) {
+      if (!alreadyMigratedShortcuts) {
         try {
           markerFile
               .writeAsStringSync(DateTime.now().toUtc().toIso8601String());

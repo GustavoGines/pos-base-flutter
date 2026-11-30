@@ -293,55 +293,43 @@ void _sanitizeAndMigrateWindowsSharedPreferencesSync({bool forceReset = false}) 
     if (!newExists) {
       if (legacyValid) {
         newDir.createSync(recursive: true);
-        legacyFile.copySync(newFile.path);
+        final legacyDecoded = json.decode(legacyFile.readAsStringSync());
+        if (legacyDecoded is Map<String, dynamic>) {
+          final copyMap = Map<String, dynamic>.from(legacyDecoded);
+          copyMap['flutter.legacy_prefs_synced_mtime_ms'] =
+              legacyFile.lastModifiedSync().millisecondsSinceEpoch;
+          newFile.writeAsStringSync(json.encode(copyMap), flush: true);
+        } else {
+          legacyFile.copySync(newFile.path);
+        }
       }
       return;
     }
 
-    // Si ambos existen y son válidos, fusionar claves del archivo legado:
-    // - Si el archivo legado (v1.8.5) fue modificado más recientemente que el nuevo,
-    //   o si en el nuevo archivo la IP es la IP por defecto de fábrica (192.168.1.200)
-    //   y en el legado el cliente había configurado su propia IP (ej. 192.168.1.150),
-    //   las claves de red y terminal del cliente en el archivo legado SIEMPRE prevalecen.
+    // Si ambos existen y son válidos, reconciliar inteligentemente desde `com.example\frontend_desktop`:
+    // Sincroniza `flutter.update_channel`, `flutter.pos_api`, `flutter.pos_api_local`,
+    // `flutter.backend_install_path`, etc., incluso si `Dev4U\Caja4U` ya tenía
+    // `caja4u_desktop_brand_v3_migrated = true` y `update_channel = stable`.
     if (legacyValid && newValid) {
       final legacyMap = json.decode(legacyFile.readAsStringSync());
       final newMap = json.decode(newFile.readAsStringSync());
 
       if (legacyMap is Map<String, dynamic> && newMap is Map<String, dynamic>) {
-        bool modified = false;
+        final int legacyMtimeMs =
+            legacyFile.lastModifiedSync().millisecondsSinceEpoch;
         final bool legacyIsNewer =
             legacyFile.lastModifiedSync().isAfter(newFile.lastModifiedSync());
+        final String exeDir = File(Platform.resolvedExecutable).parent.path;
+        final bool hasFreshOtaResult =
+            File(p.join(exeDir, 'ota_result.txt')).existsSync();
 
-        const networkAndTerminalKeys = <String>{
-          'flutter.pos_api',
-          'flutter.pos_api_local',
-          'flutter.pos_api_remote',
-          'flutter.backend_install_path',
-          'flutter.assigned_register_id',
-        };
-
-        for (final entry in legacyMap.entries) {
-          final key = entry.key;
-          final legacyVal = entry.value;
-          if (!newMap.containsKey(key)) {
-            newMap[key] = legacyVal;
-            modified = true;
-          } else if (networkAndTerminalKeys.contains(key) && legacyVal != null) {
-            final currentNewVal = newMap[key]?.toString() ?? '';
-            final legacyValStr = legacyVal.toString();
-            // Si en el nuevo archivo quedó la IP por defecto del instalador (.200)
-            // o el archivo legado es más reciente y tiene otra IP configurada por el cliente,
-            // respetamos siempre la configuración real del cliente.
-            final bool newIsFactoryDefault =
-                currentNewVal.contains('192.168.1.200');
-            if (legacyValStr.isNotEmpty &&
-                currentNewVal != legacyValStr &&
-                (newIsFactoryDefault || legacyIsNewer)) {
-              newMap[key] = legacyVal;
-              modified = true;
-            }
-          }
-        }
+        final bool modified = OtaStartupChecker.reconcileLegacyPreferencesMap(
+          legacyMap: legacyMap,
+          newMap: newMap,
+          legacyMtimeMs: legacyMtimeMs,
+          legacyIsNewer: legacyIsNewer,
+          forceLegacySync: hasFreshOtaResult,
+        );
         if (modified) {
           newFile.writeAsStringSync(json.encode(newMap), flush: true);
         }
@@ -473,9 +461,27 @@ void main() async {
   // CRÍTICO: Inicialización obligatoria para assets y plugins en desktop
   WidgetsFlutterBinding.ensureInitialized();
 
-  // 1. Sanitizar inmediatamente el archivo de preferencias en disco antes de que cualquier
-  // plugin o servicio lo lea.
+  // 1. En Windows Desktop: cerrar cualquier proceso huérfano previo de Sistema_POS.exe (ej. segunda
+  //    ventana abierta en v1.8.5 que no tenía mutex), limpiar .bak-* si el directorio es escribible
+  //    y reconciliar inmediatamente shared_preferences.json antes de que cualquier plugin lo lea.
   if (AppConfig.isDesktop && Platform.isWindows) {
+    try {
+      final exeDir = File(Platform.resolvedExecutable).parent.path;
+      if (File(p.join(exeDir, 'ota_result.txt')).existsSync()) {
+        Process.runSync(
+          'taskkill',
+          ['/F', '/FI', 'PID ne $pid', '/IM', 'Sistema_POS.exe'],
+          runInShell: false,
+        );
+      } else {
+        Process.run(
+          'taskkill',
+          ['/F', '/FI', 'PID ne $pid', '/IM', 'Sistema_POS.exe'],
+          runInShell: false,
+        ).ignore();
+      }
+      OtaStartupChecker.cleanupResidualBackupFilesInDir(exeDir);
+    } catch (_) {}
     _sanitizeAndMigrateWindowsSharedPreferencesSync();
   }
 
@@ -696,7 +702,7 @@ class _AppBootstrapState extends State<AppBootstrap> {
 
       // 🔁 RESCUE TRIGGER OTA 🔁
       if (AppConfig.isMobile) {
-        const currentAppVersion = '2.2.3';
+        const currentAppVersion = '2.2.4';
         const rescueSecret = 'pos-rescue-2026-GGLabs';
         final lastVersion = prefs.getString('app_version') ?? '1.0.0';
         if (lastVersion != currentAppVersion) {
@@ -1309,10 +1315,11 @@ class _MainAppState extends State<MainApp> {
           );
         }
 
-        // Dar un breve margen de 1.5s y reintentar contra la MISMA URL configurada por el cliente
-        // por si Apache/MySQL o la red Wi-Fi estaban despertando tras el reinicio OTA.
-        if (!success) {
-          await Future.delayed(const Duration(milliseconds: 1500));
+        // Reintentar hasta 2 veces adicionales contra la MISMA URL configurada por el cliente
+        // para tolerar hipos HTTP 500 transitorios (carrera de SistemaPOS_Schedule sobre caché en v1.8.5)
+        // o despertar de Apache/MySQL tras el reinicio OTA.
+        for (int retry = 1; retry <= 2 && !success; retry++) {
+          await Future.delayed(Duration(milliseconds: 700 * retry));
           try {
             await settingsProvider
                 .loadSettings()
@@ -1375,11 +1382,18 @@ class _MainAppState extends State<MainApp> {
             final targetVer = startupOta.version.trim().isNotEmpty &&
                     startupOta.version != 'desconocida'
                 ? startupOta.version.trim()
-                : '2.2.3';
+                : '2.2.4';
             await prefs.setString(
               UpdateService.kPendingBackendOtaTargetPrefKey,
               targetVer,
             );
+            if (startupOta.channel != null &&
+                startupOta.channel!.trim().isNotEmpty) {
+              await prefs.setString(
+                UpdateService.kPendingBackendOtaChannelHintPrefKey,
+                startupOta.channel!.trim().toLowerCase(),
+              );
+            }
             OtaStartupChecker.clearState();
           } else {
             OtaStartupChecker.clearState();

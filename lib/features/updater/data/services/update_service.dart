@@ -6,7 +6,9 @@ import 'package:http/http.dart' as http;
 import 'package:package_info_plus/package_info_plus.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import '../../../../core/config/app_config.dart';
+import '../../../settings/data/models/business_settings_model.dart';
 import '../models/update_info.dart';
+import 'ota_startup_checker.dart';
 
 class UpdateCheckResult {
   final UpdateInfo? frontendUpdate;
@@ -194,6 +196,21 @@ class UpdateService {
   static const String kPendingBackendOtaTargetPrefKey =
       'pending_backend_ota_target';
 
+  /// Pista de canal (`beta` | `stable`) extraída de `ota_result.txt` / `ota_manifest.json`
+  /// tras completar la Fase 1 del OTA.
+  static const String kPendingBackendOtaChannelHintPrefKey =
+      'pending_backend_ota_channel_hint';
+
+  /// Última versión verificada del backend local/remoto durante la sesión actual.
+  static String? lastVerifiedBackendVersion;
+
+  /// Verdadero cuando ya sabemos que el backend conectado sigue en `< v2.0.0` (ej. `1.8.5`).
+  static bool isLocalBackendKnownPreV2() {
+    final v = lastVerifiedBackendVersion?.trim() ?? '';
+    if (v.isEmpty || v == '0.0.0') return false;
+    return compareSemver(v, '2.0.0') < 0;
+  }
+
   /// Guardia en memoria de la sesión actual para garantizar que la auto-continuación manos libres
   /// de Fase 2 (Backend) se dispare automáticamente como máximo 1 sola vez por sesión (evita loops).
   static bool autoBackendSyncTriggeredThisSession = false;
@@ -273,6 +290,7 @@ class UpdateService {
     isSwitchingChannelNotifier.value = false;
     dismissedUpgradeVersionNotifier.value = null;
     autoBackendSyncTriggeredThisSession = false;
+    lastVerifiedBackendVersion = null;
   }
 
   Future<bool> _resolveIsLocalMachine(
@@ -492,6 +510,7 @@ class UpdateService {
     String resolvedFrontendVersion = '';
     String? localBackendVendorHash;
     String? pendingBackendOtaTarget;
+    String effectiveChannel = updateChannel;
     final serverTimeout =
         throwErrors ? const Duration(minutes: 4) : const Duration(seconds: 45);
 
@@ -500,15 +519,8 @@ class UpdateService {
       resolvedFrontendVersion = currentFrontendVersion;
       if (myGen != _checkGeneration) {
         return updateNotifier.value ??
-            UpdateCheckResult(channel: updateChannel, serverChecked: false);
+            UpdateCheckResult(channel: effectiveChannel, serverChecked: false);
       }
-
-      final otaToken = (prefs.getString('license_ota_token') ?? '').trim();
-      final otaHeaders = <String, String>{
-        'Accept': 'application/json',
-        'X-Ota-Protocol': '2',
-        if (otaToken.isNotEmpty) 'X-Ota-Token': otaToken,
-      };
 
       final currentApiUrl = prefs.getString('pos_api') ?? AppConfig.kApiBaseUrl;
       final isLocalServerMachine =
@@ -518,15 +530,36 @@ class UpdateService {
         remoteServerHost = Uri.tryParse(currentApiUrl.trim())?.host;
       }
 
+      final Duration retryPause = _testHttpClient != null
+          ? const Duration(milliseconds: 5)
+          : const Duration(milliseconds: 500);
+
+      // Resolver o derivar localmente `license_ota_token` ANTES de consultar check-update:
+      // En un cliente v1.8.5 virgen, `/api/settings` NO devuelve `license_ota_token`, sino
+      // `license_key` cruda en texto plano (`pos_...`). Si aún no está en SharedPreferences,
+      // consultamos `/api/settings` (con tolerancia a HTTP 500 transitorios) y derivamos el
+      // hash SHA-256 (`caja4u-ota-v2:<license_key>`) localmente para evitar `missing_license`.
+      String otaToken = (prefs.getString('license_ota_token') ?? '').trim();
+      if (otaToken.isEmpty) {
+        otaToken = await _resolveOrDeriveOtaTokenFromBackend(
+          currentApiUrl: currentApiUrl,
+          prefs: prefs,
+          retryPause: retryPause,
+        );
+      }
+
+      final otaHeaders = <String, String>{
+        'Accept': 'application/json',
+        'X-Ota-Protocol': '2',
+        if (otaToken.isNotEmpty) 'X-Ota-Token': otaToken,
+      };
+
       // 0. Obtener versión REAL del backend local (Single Source of Truth).
       // IMPORTANTE: si /version-check devuelve un HTTP 500 aislado de ~100ms (ej. race condition
       // de SistemaPOS_Schedule sobre bootstrap/cache/services.php en v1.8.5), reintentamos hasta
       // 3 veces con pausa de 500ms para no abortar jamás el auto-disparo del OTA Bridge.
       pendingBackendOtaTarget =
           prefs.getString(kPendingBackendOtaTargetPrefKey)?.trim();
-      final Duration retryPause = _testHttpClient != null
-          ? const Duration(milliseconds: 5)
-          : const Duration(milliseconds: 500);
 
       Object? lastVersionCheckError;
       bool lastErrorWasTimeout = false;
@@ -544,6 +577,7 @@ class UpdateService {
             currentBackendVersion = localData['version']?.toString() ?? '0.0.0';
             localBackendVendorHash = localData['vendor_hash']?.toString();
             localVersionCheckSucceeded = true;
+            lastVerifiedBackendVersion = currentBackendVersion;
             lastVersionCheckError = null;
             break;
           } else if (localResponse.statusCode >= 500 && attempt < 3) {
@@ -596,18 +630,21 @@ class UpdateService {
           localVersionCheckSucceeded &&
           currentBackendVersion.isNotEmpty &&
           currentBackendVersion != '0.0.0' &&
-          compareSemver(currentBackendVersion, currentFrontendVersion) >= 0 &&
-          pendingBackendOtaTarget != null &&
-          pendingBackendOtaTarget.isNotEmpty) {
-        try {
-          await prefs.remove(kPendingBackendOtaTargetPrefKey);
-          pendingBackendOtaTarget = null;
-        } catch (_) {}
+          compareSemver(currentBackendVersion, currentFrontendVersion) >= 0) {
+        if ((pendingBackendOtaTarget != null &&
+                pendingBackendOtaTarget.isNotEmpty) ||
+            prefs.containsKey(kPendingBackendOtaChannelHintPrefKey)) {
+          try {
+            await prefs.remove(kPendingBackendOtaTargetPrefKey);
+            await prefs.remove(kPendingBackendOtaChannelHintPrefKey);
+            pendingBackendOtaTarget = null;
+          } catch (_) {}
+        }
       }
 
       if (myGen != _checkGeneration) {
         return updateNotifier.value ??
-            UpdateCheckResult(channel: updateChannel, serverChecked: false);
+            UpdateCheckResult(channel: effectiveChannel, serverChecked: false);
       }
 
       // 1. Chequeo de Backend (incluye current_frontend_version para rescate anti-split-brain OTA-01)
@@ -617,7 +654,7 @@ class UpdateService {
           'component': 'backend',
           'current_version': currentBackendVersion,
           'current_frontend_version': currentFrontendVersion,
-          'channel': updateChannel,
+          'channel': effectiveChannel,
         },
       );
 
@@ -629,7 +666,7 @@ class UpdateService {
 
       if (myGen != _checkGeneration) {
         return updateNotifier.value ??
-            UpdateCheckResult(channel: updateChannel, serverChecked: false);
+            UpdateCheckResult(channel: effectiveChannel, serverChecked: false);
       }
 
       if (backendResponse.statusCode == 200) {
@@ -662,13 +699,104 @@ class UpdateService {
         }
       }
 
+      // Fallback defensivo para Fase 2 del OTA Bridge (Causa Raíz A):
+      // Si estamos en la PC Servidor Local con el Backend desfasado respecto al Frontend recién
+      // instalado (ej. Backend 1.8.5 < Frontend 2.2.4, o `pending_backend_ota_target == 2.2.4`)
+      // y la consulta en `channel=stable` devolvió `update_available: false` (o una versión menor
+      // al target porque `2.2.4` fue descargada desde `beta` pero `Dev4U\Caja4U` tenía `stable`),
+      // realizamos 1 consulta de respaldo con `channel=beta`. Si coincide exactamente con el target
+      // instalado en el Frontend, adoptamos el paquete y persistimos `update_channel = beta`.
+      final String expectedBridgeTarget = (pendingBackendOtaTarget != null &&
+              pendingBackendOtaTarget.isNotEmpty)
+          ? pendingBackendOtaTarget
+          : currentFrontendVersion;
+      final String? manifestChannelHint =
+          prefs.getString(kPendingBackendOtaChannelHintPrefKey)?.trim() ??
+              OtaStartupChecker.readInstalledManifestChannel(
+                expectedVersion: expectedBridgeTarget,
+              );
+      final bool isLocalServerBehindFrontend = !isSecondaryLanTerminal &&
+          expectedBridgeTarget.isNotEmpty &&
+          ((pendingBackendOtaTarget != null &&
+                  pendingBackendOtaTarget.isNotEmpty) ||
+              (localVersionCheckSucceeded &&
+                  currentBackendVersion.isNotEmpty &&
+                  currentBackendVersion != '0.0.0' &&
+                  compareSemver(currentBackendVersion, currentFrontendVersion) <
+                      0));
+
+      if (isLocalServerBehindFrontend &&
+          effectiveChannel == 'stable' &&
+          channelOverride == null &&
+          (backendUpdate == null ||
+              compareSemver(backendUpdate.version, expectedBridgeTarget) < 0)) {
+        final betaFallbackUri =
+            Uri.parse('${AppConfig.kLicenseServerUrl}/api/check-update')
+                .replace(
+          queryParameters: {
+            'component': 'backend',
+            'current_version': currentBackendVersion,
+            'current_frontend_version': currentFrontendVersion,
+            'channel': 'beta',
+          },
+        );
+        try {
+          final betaResponse = await _httpGet(
+            betaFallbackUri,
+            headers: otaHeaders,
+            timeout: serverTimeout,
+          );
+          if (myGen != _checkGeneration) {
+            return updateNotifier.value ??
+                UpdateCheckResult(
+                    channel: effectiveChannel, serverChecked: false);
+          }
+          if (betaResponse.statusCode == 200) {
+            anyServerCheckSucceeded = true;
+            final betaData = json.decode(betaResponse.body);
+            if (betaData['success'] == true &&
+                betaData['update_available'] == true &&
+                betaData['data'] != null) {
+              final parsedBetaBackend = UpdateInfo.fromJson(
+                Map<String, dynamic>.from(betaData['data'] as Map),
+                component: 'backend',
+                localVendorHash: localBackendVendorHash,
+              );
+              final bool matchesInstalledTarget = compareSemver(
+                        parsedBetaBackend.version,
+                        expectedBridgeTarget,
+                      ) ==
+                      0 ||
+                  (manifestChannelHint == 'beta' &&
+                      compareSemver(
+                            parsedBetaBackend.version,
+                            expectedBridgeTarget,
+                          ) >=
+                          0);
+              if (matchesInstalledTarget) {
+                backendUpdate = parsedBetaBackend;
+                effectiveChannel = 'beta';
+                if (myGen == _checkGeneration) {
+                  channelNotifier.value = 'beta';
+                }
+                try {
+                  await prefs.setString('update_channel', 'beta');
+                } catch (_) {}
+              }
+            }
+          }
+        } catch (_) {
+          // Si falla la consulta de respaldo, conservamos el resultado original de stable
+        }
+      }
+
       // 2. Chequeo de Frontend
       final frontendUri =
           Uri.parse('${AppConfig.kLicenseServerUrl}/api/check-update').replace(
         queryParameters: {
           'component': 'frontend',
           'current_version': currentFrontendVersion,
-          'channel': updateChannel,
+          'channel': effectiveChannel,
         },
       );
 
@@ -743,7 +871,7 @@ class UpdateService {
       isSecondaryLanTerminal: isSecondaryLanTerminal,
       waitingForMainServerUpdate: waitingForMainServerUpdate,
       heldFrontendVersion: heldFrontendVersion,
-      channel: updateChannel,
+      channel: effectiveChannel,
       serverChecked: anyServerCheckSucceeded,
       currentFrontendVersion: resolvedFrontendVersion,
       localBackendVendorHash: localBackendVendorHash,
@@ -756,6 +884,60 @@ class UpdateService {
       updateNotifier.value = null;
     }
     return result;
+  }
+
+  /// Obtiene `license_ota_token` desde `/api/settings` o lo deriva localmente con
+  /// `SHA256("caja4u-ota-v2:" + trim(license_key))` cuando el backend aún es legado (`<= v1.8.5`
+  /// y devuelve `license_key` cruda sin `****`), tolerando hasta 3 intentos ante `HTTP 500`.
+  Future<String> _resolveOrDeriveOtaTokenFromBackend({
+    required String currentApiUrl,
+    required SharedPreferences prefs,
+    required Duration retryPause,
+  }) async {
+    for (int attempt = 1; attempt <= 3; attempt++) {
+      try {
+        final settingsUri = Uri.parse(
+          '$currentApiUrl/settings?t=${DateTime.now().millisecondsSinceEpoch}_ota_$attempt',
+        );
+        final res = await _httpGet(
+          settingsUri,
+          headers: const {'Accept': 'application/json'},
+          timeout: const Duration(seconds: 5),
+        );
+        if (res.statusCode == 200) {
+          final decoded = json.decode(res.body);
+          if (decoded is Map<String, dynamic>) {
+            final explicit =
+                decoded['license_ota_token']?.toString().trim() ?? '';
+            final derived = explicit.isNotEmpty
+                ? explicit
+                : (BusinessSettingsModel.computeFallbackOtaToken(
+                      decoded['license_key'] ?? decoded['license_api_key'],
+                    ) ??
+                    '');
+            if (derived.isNotEmpty) {
+              try {
+                await prefs.setString('license_ota_token', derived);
+              } catch (_) {}
+              return derived;
+            }
+          }
+          return '';
+        }
+        if (res.statusCode >= 500 && attempt < 3) {
+          await Future<void>.delayed(retryPause);
+          continue;
+        }
+        return '';
+      } catch (_) {
+        if (attempt < 3) {
+          await Future<void>.delayed(retryPause);
+          continue;
+        }
+        return '';
+      }
+    }
+    return '';
   }
 }
 

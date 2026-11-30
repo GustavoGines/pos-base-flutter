@@ -751,14 +751,26 @@ int pruneDeletedFilesAndSaveManifest({
       ...newFilesNormalized,
       ...preservedVendorFiles,
     ];
+    final String? manifestChannel =
+        newManifest['channel']?.toString().trim().toLowerCase();
     final manifestToSave = <String, dynamic>{
       'version': newManifest['version'] ?? '',
       'component': newManifest['component'] ?? '',
       'scope': isAppScope && preservedVendorFiles.isNotEmpty ? 'full' : scope,
+      if (manifestChannel != null && manifestChannel.isNotEmpty)
+        'channel': manifestChannel,
       'updated_at': DateTime.now().toUtc().toIso8601String(),
       'files': mergedFiles,
     };
     prevManifestFile.writeAsStringSync(jsonEncode(manifestToSave));
+
+    // Si un updater legado (ej. v1.8.5) había extraído ota_manifest.json suelto en raíz, limpiarlo
+    final legacyRootManifest = File(p.join(targetDir, 'ota_manifest.json'));
+    if (legacyRootManifest.existsSync()) {
+      try {
+        legacyRootManifest.deleteSync();
+      } catch (_) {}
+    }
   } catch (e) {
     log.log('Advertencia guardando .ota_manifest.json: $e');
   }
@@ -768,6 +780,124 @@ int pruneDeletedFilesAndSaveManifest({
   }
 
   return deletedCount;
+}
+
+/// Extrae el canal (`beta` o `stable`) declarado dentro de `ota_manifest.json` si está presente.
+String? extractChannelFromManifestBytes(Uint8List? manifestBytes) {
+  if (manifestBytes == null || manifestBytes.isEmpty) return null;
+  try {
+    final decoded = jsonDecode(utf8.decode(manifestBytes));
+    if (decoded is Map<String, dynamic>) {
+      final raw = decoded['channel']?.toString().trim().toLowerCase();
+      if (raw == 'beta' || raw == 'stable') {
+        return raw;
+      }
+    }
+  } catch (_) {}
+  return null;
+}
+
+final RegExp _kResidualOtaBackupPattern = RegExp(
+  r'\.(?:bak-\d+|ota_bak_\d+|ota_tmp_\d+)$',
+  caseSensitive: false,
+);
+
+/// Limpia recursivamente archivos basura residuales de extracciones OTA previas
+/// (`*.bak-<timestamp>` dejados por el updater v1.8.5 cuando había procesos abiertos,
+/// así como `*.ota_bak_<ts>` / `*.ota_tmp_<ts>` huérfanos), sin tocar jamás `.env.backup`
+/// ni `shared_preferences.json.bak`.
+int cleanupResidualOtaBackupFiles(String dirPath, {OtaLogger? log}) {
+  int removed = 0;
+  try {
+    final dir = Directory(dirPath);
+    if (!dir.existsSync()) return 0;
+
+    for (final entity in dir.listSync(recursive: true, followLinks: false)) {
+      if (entity is! File) continue;
+      final name = p.basename(entity.path);
+      if (_kResidualOtaBackupPattern.hasMatch(name)) {
+        try {
+          entity.deleteSync();
+          removed++;
+        } catch (_) {}
+      }
+    }
+    if (removed > 0) {
+      log?.log(
+        'Limpieza preventiva: $removed archivo(s) residual(es) .bak-*/.ota_bak_* eliminado(s) en $dirPath.',
+      );
+    }
+  } catch (e) {
+    log?.log('Advertencia limpiando respaldos residuales en $dirPath: $e');
+  }
+  return removed;
+}
+
+/// Reconcilia de forma determinista el mapa de preferencias legadas (`com.example\frontend_desktop`)
+/// hacia el nuevo mapa (`Dev4U\Caja4U`), sincronizando canal (`flutter.update_channel`), URLs de red,
+/// ruta del backend y caja asignada incluso si `Dev4U\Caja4U` ya tenía `caja4u_desktop_brand_v3_migrated = true`.
+/// Retorna `true` si `newMap` fue modificado.
+bool reconcileLegacyPreferencesMap({
+  required Map<String, dynamic> legacyMap,
+  required Map<String, dynamic> newMap,
+  required int legacyMtimeMs,
+  required bool legacyIsNewer,
+  bool forceLegacySync = false,
+}) {
+  bool changed = false;
+  final int? lastSyncedMtimeMs =
+      (newMap['flutter.legacy_prefs_synced_mtime_ms'] as num?)?.toInt();
+
+  // Si nunca se selló `legacy_prefs_synced_mtime_ms`, sincronizamos si el archivo legado es más nuevo
+  // o si venimos saliendo inmediatamente de un OTA (`forceLegacySync`). Si ya existía sello previo,
+  // sincronizamos únicamente cuando el archivo legado volvió a modificarse (`legacyMtimeMs > lastSyncedMtimeMs`).
+  final bool legacyUpdatedSinceLastSync = lastSyncedMtimeMs == null
+      ? (legacyIsNewer || forceLegacySync)
+      : (legacyMtimeMs > lastSyncedMtimeMs);
+
+  const reconciledKeys = <String>{
+    'flutter.pos_api',
+    'flutter.pos_api_local',
+    'flutter.pos_api_remote',
+    'flutter.backend_install_path',
+    'flutter.assigned_register_id',
+    'flutter.assigned_cash_register_id',
+    'flutter.update_channel',
+    'flutter.license_ota_token',
+  };
+
+  for (final entry in legacyMap.entries) {
+    final key = entry.key;
+    final legacyVal = entry.value;
+    if (!newMap.containsKey(key)) {
+      if (legacyVal != null) {
+        newMap[key] = legacyVal;
+        changed = true;
+      }
+    } else if (reconciledKeys.contains(key) && legacyVal != null) {
+      final currentNewVal = newMap[key]?.toString() ?? '';
+      final legacyValStr = legacyVal.toString().trim();
+      if (legacyValStr.isEmpty) continue;
+
+      final bool newIsFactoryDefault =
+          (key == 'flutter.pos_api' || key == 'flutter.pos_api_local') &&
+              currentNewVal.contains('192.168.1.200');
+
+      if (currentNewVal != legacyVal.toString() &&
+          (newIsFactoryDefault || legacyUpdatedSinceLastSync)) {
+        newMap[key] = legacyVal;
+        changed = true;
+      }
+    }
+  }
+
+  if (lastSyncedMtimeMs != legacyMtimeMs &&
+      (changed || lastSyncedMtimeMs == null || legacyUpdatedSinceLastSync)) {
+    newMap['flutter.legacy_prefs_synced_mtime_ms'] = legacyMtimeMs;
+    changed = true;
+  }
+
+  return changed;
 }
 
 /// Garantiza de forma idempotente que el archivo `.env` de un cliente que
@@ -1310,4 +1440,182 @@ Future<T> runWithBackendServicesSuspended<T>({
       }
     }
   }
+}
+
+bool _isFileWriteLocked(File file) {
+  if (!file.existsSync()) return false;
+  try {
+    final raf = file.openSync(mode: FileMode.append);
+    raf.closeSync();
+    return false;
+  } catch (_) {
+    return true;
+  }
+}
+
+/// Verifica si existe al menos una instancia activa de [imageName] en Windows (`tasklist`).
+bool isWindowsProcessRunning(
+  String imageName, {
+  OtaProcessRunner processRunner = _defaultOtaProcessRunner,
+}) {
+  try {
+    final res = processRunner(
+      'tasklist',
+      ['/FI', 'IMAGENAME eq $imageName', '/NH'],
+    );
+    if (res.exitCode != 0) return false;
+    final out = res.stdout.toString().toLowerCase();
+    return out.contains(imageName.toLowerCase());
+  } catch (_) {
+    return false;
+  }
+}
+
+/// Espera hasta [gracefulChecks] intervalos (por defecto 5s) a que todas las instancias de
+/// `Sistema_POS.exe` terminen limpiamente y liberen sus locks; si sigue corriendo o bloqueado,
+/// ejecuta `taskkill /F /IM Sistema_POS.exe`, espera [postKillDelay] (1s) y re-verifica.
+Future<bool> ensureFrontendProcessStopped({
+  required File exeFile,
+  required OtaLogger log,
+  OtaProcessRunner processRunner = _defaultOtaProcessRunner,
+  Duration pollInterval = const Duration(seconds: 1),
+  int gracefulChecks = 5,
+  Duration postKillDelay = const Duration(seconds: 1),
+  bool Function(File file)? lockChecker,
+}) async {
+  final checkLocked = lockChecker ?? _isFileWriteLocked;
+
+  for (int i = 0; i < gracefulChecks; i++) {
+    final running =
+        isWindowsProcessRunning('Sistema_POS.exe', processRunner: processRunner);
+    final locked = checkLocked(exeFile);
+    if (!running && !locked) {
+      log.log('Sistema_POS.exe cerrado y desbloqueado tras $i segundo(s).');
+      return true;
+    }
+    await Future<void>.delayed(pollInterval);
+  }
+
+  log.log(
+    'Sistema_POS.exe sigue en ejecución o bloqueado tras ${gracefulChecks}s — '
+    'forzando cierre de instancias remanentes (taskkill /F /IM Sistema_POS.exe)...',
+  );
+  try {
+    final killRes =
+        processRunner('taskkill', ['/F', '/IM', 'Sistema_POS.exe']);
+    if (killRes.exitCode == 0) {
+      log.log('  taskkill /F /IM Sistema_POS.exe ejecutado correctamente.');
+    } else {
+      log.log(
+          '  taskkill retornó exitCode=${killRes.exitCode} (puede haber terminado justo antes).');
+    }
+  } catch (e) {
+    log.log('  Advertencia ejecutando taskkill sobre Sistema_POS.exe: $e');
+  }
+
+  if (postKillDelay > Duration.zero) {
+    await Future<void>.delayed(postKillDelay);
+  }
+
+  for (int retry = 0; retry < 3; retry++) {
+    final running =
+        isWindowsProcessRunning('Sistema_POS.exe', processRunner: processRunner);
+    final locked = checkLocked(exeFile);
+    if (!running && !locked) {
+      log.log('Handles de Sistema_POS.exe liberados correctamente post-taskkill.');
+      return true;
+    }
+    await Future<void>.delayed(pollInterval);
+  }
+
+  log.log(
+      'Advertencia: Sistema_POS.exe aún reporta lock tras taskkill — continuando con extracción diferencial.');
+  return false;
+}
+
+/// Relanza `Sistema_POS.exe` delegando primero en `explorer.exe "<exePath>"` para que el shell
+/// interactivo de Windows lo abra con el token estándar des-elevado del usuario (evitando heredar
+/// el token de Administrador de `updater.exe` y bloqueos UIPI). Si tras [verifyPolls] sondeos no se
+/// detecta `Sistema_POS.exe` en ejecución, aplica el fallback directo `Process.start` desacoplado.
+Future<bool> relaunchFrontendDeElevated({
+  required String exePath,
+  required String targetDir,
+  required OtaLogger log,
+  OtaProcessRunner processRunner = _defaultOtaProcessRunner,
+  Future<void> Function(String exe, List<String> args, String workingDir)?
+      detachedStarter,
+  String? explorerExeOverride,
+  Duration pollInterval = const Duration(milliseconds: 500),
+  int verifyPolls = 6,
+}) async {
+  final sysRoot = Platform.environment['SystemRoot'] ?? r'C:\Windows';
+  final explorerPath = explorerExeOverride ?? p.join(sysRoot, 'explorer.exe');
+
+  if (explorerExeOverride != null || File(explorerPath).existsSync()) {
+    try {
+      log.log(
+        'Solicitando relanzamiento des-elevado vía explorer.exe "$exePath"...',
+        forceFlush: true,
+      );
+      processRunner(
+        explorerPath,
+        [exePath],
+        workingDirectory: targetDir,
+      );
+
+      for (int i = 0; i < verifyPolls; i++) {
+        await Future<void>.delayed(pollInterval);
+        if (isWindowsProcessRunning('Sistema_POS.exe',
+            processRunner: processRunner)) {
+          log.log(
+            'Sistema_POS.exe relanzado exitosamente en contexto de usuario estándar (explorer.exe).',
+            forceFlush: true,
+          );
+          return true;
+        }
+      }
+      log.log(
+        'explorer.exe no levantó Sistema_POS.exe en el tiempo esperado — activando fallback directo...',
+        forceFlush: true,
+      );
+    } catch (e) {
+      log.log(
+        'Advertencia invocando explorer.exe ($e) — activando fallback directo...',
+        forceFlush: true,
+      );
+    }
+  }
+
+  final starter = detachedStarter ??
+      (String exe, List<String> args, String workingDir) async {
+        await Process.start(
+          exe,
+          args,
+          workingDirectory: workingDir,
+          mode: ProcessStartMode.detached,
+          runInShell: false,
+        );
+      };
+
+  for (int attempt = 1; attempt <= 3; attempt++) {
+    try {
+      await starter(exePath, const <String>[], targetDir);
+      log.log(
+        'Sistema_POS.exe relanzado vía fallback directo (intento $attempt).',
+        forceFlush: true,
+      );
+      return true;
+    } catch (e) {
+      log.log(
+        'Intento $attempt de fallback directo falló: $e',
+        forceFlush: true,
+      );
+      if (attempt < 3) {
+        await Future<void>.delayed(Duration(seconds: attempt));
+      }
+    }
+  }
+
+  log.err('No se pudo relanzar Sistema_POS.exe tras agotar explorer.exe y fallback directo.');
+  return false;
 }

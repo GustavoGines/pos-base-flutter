@@ -32,6 +32,7 @@ class BusinessSettingsModel extends BusinessSettings {
     super.demoOnboardingDismissed = false,
     super.isFreshEmptyStore = false,
     super.demoSeededAt,
+    super.isLegacyBackendWithoutOtaToken = false,
     super.logoPath,
     super.logoUrl,
     super.globalWholesalePercentage,
@@ -213,6 +214,7 @@ class BusinessSettingsModel extends BusinessSettings {
           : computeFallbackOtaToken(
               json['license_key'] ?? json['license_api_key'],
             ),
+      isLegacyBackendWithoutOtaToken: !json.containsKey('license_ota_token'),
       licenseAllowOtaUpdates: json['license_allow_ota_updates'] == null
           ? json['license_is_lifetime'] != '1'
           : (json['license_allow_ota_updates'] == '1' ||

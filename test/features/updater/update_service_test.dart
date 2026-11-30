@@ -15,6 +15,7 @@ import 'package:frontend_desktop/features/settings/domain/usecases/get_settings_
 import 'package:frontend_desktop/features/settings/domain/usecases/update_settings_usecase.dart';
 import 'package:frontend_desktop/features/settings/presentation/providers/settings_provider.dart';
 import 'package:frontend_desktop/features/updater/data/models/update_info.dart';
+import 'package:frontend_desktop/features/updater/data/services/ota_startup_checker.dart';
 import 'package:frontend_desktop/features/updater/data/services/update_service.dart';
 import 'package:frontend_desktop/features/updater/presentation/widgets/upgrade_news_dialog.dart';
 
@@ -221,11 +222,11 @@ void main() {
       service.stopPeriodicCheck();
       expect(service.isPeriodicCheckActive, isFalse);
       // Con intervalo 30ms en ~95ms solo hubo 1 llamada manual + ~2-3 ticks de 1 único timer
-      // (cada ciclo hace 3 intentos en /version-check + 1 en /api/check-update = 4 requests/ciclo)
+      // (cloudCheckCount mide exactamente 1 consulta remota por ciclo)
       expect(cloudCheckCount, greaterThanOrEqualTo(2));
       expect(cloudCheckCount, lessThanOrEqualTo(5));
       expect(hitCount, greaterThanOrEqualTo(4));
-      expect(hitCount, lessThanOrEqualTo(20));
+      expect(hitCount, lessThanOrEqualTo(36));
     });
 
     test(
@@ -951,6 +952,201 @@ void main() {
           ),
         ),
       );
+    });
+
+    test(
+        'Escenario Real v1.8.5 -> v2.2.4 Virgen: reconcilia AppData sucio, deriva X-Ota-Token desde license_key cruda con HTTP 500 inicial, aplica fallback stable->beta y frena spam license/sync',
+        () async {
+      // 1) Simular AppData real: com.example\frontend_desktop en beta (sin license_ota_token)
+      //    y Dev4U\Caja4U preexistente sucio con update_channel=stable y caja4u_desktop_brand_v3_migrated=true
+      final legacyPrefsFrom185 = <String, dynamic>{
+        'flutter.pos_api':
+            'http://192.168.1.150/Sistema_POS/pos-backend/public/api',
+        'flutter.pos_api_local':
+            'http://192.168.1.150/Sistema_POS/pos-backend/public/api',
+        'flutter.backend_install_path':
+            r'C:\laragon\www\Sistema_POS\pos-backend',
+        'flutter.update_channel': 'beta',
+      };
+      final preExistingCaja4uPrefs = <String, dynamic>{
+        'flutter.caja4u_desktop_brand_v3_migrated': true,
+        'flutter.pos_api':
+            'http://192.168.1.200/Sistema_POS/pos-backend/public/api',
+        'flutter.update_channel': 'stable',
+      };
+
+      final didReconcile = OtaStartupChecker.reconcileLegacyPreferencesMap(
+        legacyMap: legacyPrefsFrom185,
+        newMap: preExistingCaja4uPrefs,
+        legacyMtimeMs: 1796050121000,
+        legacyIsNewer: true,
+        forceLegacySync: true,
+      );
+      expect(didReconcile, isTrue);
+      expect(preExistingCaja4uPrefs['flutter.update_channel'], 'beta');
+      expect(
+        preExistingCaja4uPrefs['flutter.pos_api'],
+        'http://192.168.1.150/Sistema_POS/pos-backend/public/api',
+      );
+      expect(
+        preExistingCaja4uPrefs['flutter.backend_install_path'],
+        r'C:\laragon\www\Sistema_POS\pos-backend',
+      );
+
+      // 2) Simular el peor caso defensivo: incluso si update_channel hubiera quedado en 'stable'
+      //    y NO existe license_ota_token en prefs, contra un Backend v1.8.5 que lanza HTTP 500 inicial
+      const rawKey185 = 'pos_VIRGIN_185_NOTEBOOK_KEY';
+      final expectedToken = sha256
+          .convert(utf8.encode('caja4u-ota-v2:$rawKey185'))
+          .toString();
+
+      SharedPreferences.setMockInitialValues({
+        'pos_api': 'http://192.168.1.150/Sistema_POS/pos-backend/public/api',
+        'backend_install_path': r'C:\laragon\www\Sistema_POS\pos-backend',
+        'update_channel': 'stable', // Peor caso: forzamos que arranque en stable para probar también el fallback a beta
+        UpdateService.kPendingBackendOtaTargetPrefKey: '2.2.4',
+        UpdateService.kPendingBackendOtaChannelHintPrefKey: 'beta',
+      });
+
+      int settingsHits = 0;
+      int versionCheckHits = 0;
+      final List<String> checkedChannels = <String>[];
+      final List<String?> sentOtaTokens = <String?>[];
+
+      final service = UpdateService();
+      service.configureForTesting(
+        frontendVersionProvider: () async => '2.2.4',
+        isLocalMachineChecker: (_) async => true,
+        forceAllowInDebug: true,
+        httpClient: MockClient((request) async {
+          if (request.url.path.endsWith('/settings')) {
+            settingsHits++;
+            if (settingsHits == 1) {
+              // Hipo HTTP 500 clásico de SistemaPOS_Schedule en v1.8.5
+              return http.Response('Target class [view] does not exist', 500);
+            }
+            // Respuesta real de SettingController::index() en v1.8.5 (sin license_ota_token, clave cruda)
+            return http.Response(
+              jsonEncode({
+                'company_name': 'Despensa Notebook',
+                'license_key': rawKey185,
+                'app_plan': 'pro',
+                'license_plan_mode': 'lifetime',
+                'license_is_lifetime': '1',
+                'last_license_check': '2026-09-01T10:00:00Z',
+              }),
+              200,
+            );
+          }
+
+          if (request.url.path.endsWith('/version-check')) {
+            versionCheckHits++;
+            if (versionCheckHits == 1) {
+              return http.Response('rename(packages.php): Access denied', 500);
+            }
+            return http.Response(jsonEncode({'version': '1.8.5'}), 200);
+          }
+
+          if (request.url.path.endsWith('/api/check-update')) {
+            final comp = request.url.queryParameters['component'];
+            final ch = request.url.queryParameters['channel'] ?? 'stable';
+            checkedChannels.add('$comp:$ch');
+            sentOtaTokens.add(request.headers['X-Ota-Token']);
+
+            // En stable aún NO existe 2.2.4
+            if (ch == 'stable') {
+              return http.Response(
+                jsonEncode({
+                  'success': true,
+                  'update_available': false,
+                  'data': null,
+                }),
+                200,
+              );
+            }
+
+            // En beta SÍ existe 2.2.4; requiere X-Ota-Token válido para devolver download_url
+            if (comp == 'backend' && ch == 'beta') {
+              final hasValidToken =
+                  request.headers['X-Ota-Token'] == expectedToken;
+              return http.Response(
+                jsonEncode({
+                  'success': true,
+                  'update_available': true,
+                  'data': {
+                    'version': '2.2.4',
+                    'download_url': hasValidToken
+                        ? 'https://r2.caja4u.com/update_backend_v2.2.4.zip'
+                        : null,
+                    'app_download_url': hasValidToken
+                        ? 'https://r2.caja4u.com/update_backend_app_v2.2.4.zip'
+                        : null,
+                    'vendor_hash': hasValidToken ? 'f' * 64 : null,
+                    'changelog': 'Backend 2.2.4',
+                    'is_critical': false,
+                    'can_auto_update': hasValidToken,
+                    'ota_block_reason':
+                        hasValidToken ? null : 'missing_license',
+                  },
+                }),
+                200,
+              );
+            }
+
+            return http.Response(
+              jsonEncode({
+                'success': true,
+                'update_available': false,
+                'data': null,
+              }),
+              200,
+            );
+          }
+
+          return http.Response('Not Found', 404);
+        }),
+      );
+
+      final result = await service.checkUpdate(throwErrors: true);
+
+      // Verificaciones de Causa Raíz A + B:
+      expect(settingsHits, 2,
+          reason: 'Superó el HTTP 500 inicial en /settings y obtuvo license_key');
+      expect(versionCheckHits, 2,
+          reason: 'Superó el HTTP 500 inicial en /version-check');
+      expect(sentOtaTokens, everyElement(equals(expectedToken)),
+          reason:
+              'Todas las consultas a check-update enviaron X-Ota-Token derivado localmente');
+      expect(checkedChannels, containsAllInOrder(['backend:stable', 'backend:beta']),
+          reason:
+              'Al recibir update_available:false en stable, ejecutó fallback automático a beta');
+      expect(result.hasLocalServerSplitBrain, isTrue);
+      expect(result.backendUpdate, isNotNull);
+      expect(result.backendUpdate!.version, '2.2.4');
+      expect(result.backendUpdate!.canAutoUpdate, isTrue);
+      expect(result.backendUpdate!.useLightweightAppPackage, isFalse,
+          reason:
+              'Contra Backend 1.8.5 sin vendor_hash descarga el ZIP completo con vendor/');
+      expect(
+        result.backendUpdate!.effectiveDownloadUrl,
+        'https://r2.caja4u.com/update_backend_v2.2.4.zip',
+      );
+      expect(result.channel, 'beta');
+
+      final prefsAfter = await SharedPreferences.getInstance();
+      expect(prefsAfter.getString('license_ota_token'), expectedToken);
+      expect(prefsAfter.getString('update_channel'), 'beta');
+      expect(UpdateService.isLocalBackendKnownPreV2(), isTrue);
+
+      // Verificar que BusinessSettingsModel marca isLegacyBackendWithoutOtaToken = true
+      // para frenar sincronizaciones automáticas en vano contra POST /api/settings/license/sync
+      final parsedLegacySettings = BusinessSettingsModel.fromJson({
+        'license_key': rawKey185,
+        'app_plan': 'pro',
+        'last_license_check': '2026-01-01T00:00:00Z',
+      });
+      expect(parsedLegacySettings.isLegacyBackendWithoutOtaToken, isTrue);
+      expect(parsedLegacySettings.licenseOtaToken, expectedToken);
     });
   });
 }

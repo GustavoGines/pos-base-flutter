@@ -9,6 +9,7 @@ class OtaStartupResult {
   final String version;
   final String logContent;
   final bool wasPending;
+  final String? channel;
 
   const OtaStartupResult({
     required this.success,
@@ -16,6 +17,7 @@ class OtaStartupResult {
     required this.version,
     required this.logContent,
     required this.wasPending,
+    this.channel,
   });
 }
 
@@ -52,14 +54,19 @@ class OtaStartupChecker {
       String version = 'desconocida';
       String component = 'frontend';
       bool wasPending = false;
+      String? channel;
 
       if (resultRaw.startsWith('{')) {
-        // Formato JSON — updater.exe OTA v3
+        // Formato JSON — updater.exe OTA v3+
         try {
           final data = jsonDecode(resultRaw) as Map<String, dynamic>;
           success = data['status']?.toString() == 'SUCCESS';
           version = data['version']?.toString() ?? 'desconocida';
           component = data['component']?.toString() ?? 'frontend';
+          final rawCh = data['channel']?.toString().trim().toLowerCase();
+          if (rawCh == 'beta' || rawCh == 'stable') {
+            channel = rawCh;
+          }
         } catch (_) {
           // Si el JSON está corrupto, intentamos el texto plano
           success = resultRaw.contains('SUCCESS');
@@ -79,6 +86,11 @@ class OtaStartupChecker {
           } catch (_) {}
         }
       }
+
+      channel ??= readInstalledManifestChannel(
+        installDir: _installPath,
+        expectedVersion: version != 'desconocida' ? version : null,
+      );
 
       // ── Leer las últimas 40 líneas del log ───────────────────────────
       String logContent = '';
@@ -101,10 +113,133 @@ class OtaStartupChecker {
         version: version,
         logContent: logContent,
         wasPending: wasPending,
+        channel: channel,
       );
     } catch (_) {
       return null;
     }
+  }
+
+  /// Lee el canal (`beta` | `stable`) declarado en `.ota_manifest.json` o `ota_manifest.json`
+  /// dentro de [installDir] (extraído tanto por el updater moderno como por el updater legado v1.8.5).
+  static String? readInstalledManifestChannel({
+    String? installDir,
+    String? expectedVersion,
+  }) {
+    final baseDir = installDir ?? _installPath;
+    for (final fileName in const ['.ota_manifest.json', 'ota_manifest.json']) {
+      try {
+        final file = File(p.join(baseDir, fileName));
+        if (!file.existsSync()) continue;
+        final decoded = jsonDecode(file.readAsStringSync());
+        if (decoded is! Map<String, dynamic>) continue;
+        if (expectedVersion != null && expectedVersion.trim().isNotEmpty) {
+          final manifestVer = decoded['version']
+                  ?.toString()
+                  .trim()
+                  .replaceFirst(RegExp(r'^[vV]'), '') ??
+              '';
+          final cleanExpected =
+              expectedVersion.trim().replaceFirst(RegExp(r'^[vV]'), '');
+          if (manifestVer.isNotEmpty && manifestVer != cleanExpected) {
+            continue;
+          }
+        }
+        final ch = decoded['channel']?.toString().trim().toLowerCase();
+        if (ch == 'beta' || ch == 'stable') {
+          return ch;
+        }
+      } catch (_) {}
+    }
+    return null;
+  }
+
+  static final RegExp _kResidualBackupPattern = RegExp(
+    r'\.(?:bak-\d+|ota_bak_\d+|ota_tmp_\d+)$',
+    caseSensitive: false,
+  );
+
+  /// Limpia archivos residuales `.bak-<ts>` / `.ota_bak_<ts>` si el directorio es escribible.
+  static int cleanupResidualBackupFilesInDir([String? customDir]) {
+    int deleted = 0;
+    try {
+      final dir = Directory(customDir ?? _installPath);
+      if (!dir.existsSync()) return 0;
+      for (final entity in dir.listSync(recursive: true, followLinks: false)) {
+        if (entity is! File) continue;
+        if (_kResidualBackupPattern.hasMatch(p.basename(entity.path))) {
+          try {
+            entity.deleteSync();
+            deleted++;
+          } catch (_) {}
+        }
+      }
+    } catch (_) {}
+    return deleted;
+  }
+
+  /// Reconcilia de forma determinista el mapa de preferencias legadas (`com.example\frontend_desktop`)
+  /// hacia `Dev4U\Caja4U`, garantizando que cambios hechos en `v1.8.5` (como activar `update_channel = beta`
+  /// o ajustar `pos_api` / `backend_install_path`) prevalezcan incluso si `Dev4U\Caja4U` ya existía sucio
+  /// con `caja4u_desktop_brand_v3_migrated = true`, sin pisar cambios futuros hechos dentro de `v2.2.4+`.
+  static bool reconcileLegacyPreferencesMap({
+    required Map<String, dynamic> legacyMap,
+    required Map<String, dynamic> newMap,
+    required int legacyMtimeMs,
+    required bool legacyIsNewer,
+    bool forceLegacySync = false,
+  }) {
+    bool changed = false;
+    final int? lastSyncedMtimeMs =
+        (newMap['flutter.legacy_prefs_synced_mtime_ms'] as num?)?.toInt();
+
+    final bool legacyUpdatedSinceLastSync = lastSyncedMtimeMs == null
+        ? (legacyIsNewer || forceLegacySync)
+        : (legacyMtimeMs > lastSyncedMtimeMs);
+
+    const reconciledKeys = <String>{
+      'flutter.pos_api',
+      'flutter.pos_api_local',
+      'flutter.pos_api_remote',
+      'flutter.backend_install_path',
+      'flutter.assigned_register_id',
+      'flutter.assigned_cash_register_id',
+      'flutter.update_channel',
+      'flutter.license_ota_token',
+    };
+
+    for (final entry in legacyMap.entries) {
+      final key = entry.key;
+      final legacyVal = entry.value;
+      if (!newMap.containsKey(key)) {
+        if (legacyVal != null) {
+          newMap[key] = legacyVal;
+          changed = true;
+        }
+      } else if (reconciledKeys.contains(key) && legacyVal != null) {
+        final currentNewVal = newMap[key]?.toString() ?? '';
+        final legacyValStr = legacyVal.toString().trim();
+        if (legacyValStr.isEmpty) continue;
+
+        final bool newIsFactoryDefault =
+            (key == 'flutter.pos_api' || key == 'flutter.pos_api_local') &&
+                currentNewVal.contains('192.168.1.200');
+
+        if (currentNewVal != legacyVal.toString() &&
+            (newIsFactoryDefault || legacyUpdatedSinceLastSync)) {
+          newMap[key] = legacyVal;
+          changed = true;
+        }
+      }
+    }
+
+    if (lastSyncedMtimeMs != legacyMtimeMs &&
+        (changed || lastSyncedMtimeMs == null || legacyUpdatedSinceLastSync)) {
+      newMap['flutter.legacy_prefs_synced_mtime_ms'] = legacyMtimeMs;
+      changed = true;
+    }
+
+    return changed;
   }
 
   /// Limpia los archivos de estado OTA tras mostrar el resultado al usuario.

@@ -602,4 +602,234 @@ void main() {
       expect(resolved, equals(expectedPhp.path));
     });
   });
+
+  group('Blindajes v2.2.4 — Causas Raíz A y C en Updater', () {
+    late Directory tempDir;
+
+    setUp(() {
+      tempDir = Directory.systemTemp.createTempSync('ota_v224_updater_test_');
+    });
+
+    tearDown(() {
+      if (tempDir.existsSync()) {
+        tempDir.deleteSync(recursive: true);
+      }
+    });
+
+    test(
+        'reconcileLegacyPreferencesMap sincroniza update_channel=beta y pos_api desde com.example incluso si Dev4U\\Caja4U ya tenía caja4u_desktop_brand_v3_migrated=true, sin pisar ediciones posteriores',
+        () {
+      final legacyMap = <String, dynamic>{
+        'flutter.pos_api': 'http://192.168.1.150/Sistema_POS/pos-backend/public/api',
+        'flutter.pos_api_local':
+            'http://192.168.1.150/Sistema_POS/pos-backend/public/api',
+        'flutter.backend_install_path':
+            r'C:\laragon\www\Sistema_POS\pos-backend',
+        'flutter.update_channel': 'beta',
+      };
+      final dirtyNewMap = <String, dynamic>{
+        'flutter.caja4u_desktop_brand_v3_migrated': true,
+        'flutter.pos_api': 'http://192.168.1.200/Sistema_POS/pos-backend/public/api',
+        'flutter.pos_api_local':
+            'http://192.168.1.200/Sistema_POS/pos-backend/public/api',
+        'flutter.update_channel': 'stable',
+      };
+
+      // 1) Primera reconciliación tras OTA desde v1.8.5 -> migra beta, IP .150 y backend_install_path
+      final changed = reconcileLegacyPreferencesMap(
+        legacyMap: legacyMap,
+        newMap: dirtyNewMap,
+        legacyMtimeMs: 1796050121000,
+        legacyIsNewer: true,
+        forceLegacySync: true,
+      );
+      expect(changed, isTrue);
+      expect(dirtyNewMap['flutter.update_channel'], equals('beta'));
+      expect(
+        dirtyNewMap['flutter.pos_api'],
+        equals('http://192.168.1.150/Sistema_POS/pos-backend/public/api'),
+      );
+      expect(
+        dirtyNewMap['flutter.backend_install_path'],
+        equals(r'C:\laragon\www\Sistema_POS\pos-backend'),
+      );
+      expect(
+        dirtyNewMap['flutter.legacy_prefs_synced_mtime_ms'],
+        equals(1796050121000),
+      );
+
+      // 2) Si luego el usuario dentro de v2.2.4 vuelve manualmente a 'stable' sin tocar v1.8.5,
+      // el próximo arranque NO pisa la elección nueva porque legacyMtimeMs no cambió
+      dirtyNewMap['flutter.update_channel'] = 'stable';
+      final changedSecondBoot = reconcileLegacyPreferencesMap(
+        legacyMap: legacyMap,
+        newMap: dirtyNewMap,
+        legacyMtimeMs: 1796050121000,
+        legacyIsNewer: false,
+        forceLegacySync: false,
+      );
+      expect(changedSecondBoot, isFalse);
+      expect(dirtyNewMap['flutter.update_channel'], equals('stable'));
+    });
+
+    test(
+        'cleanupResidualOtaBackupFiles elimina *.bak-<ts>, *.ota_bak_<ts> y *.ota_tmp_<ts> recursivamente preservando .env.backup y *.bak normales',
+        () {
+      File(p.join(tempDir.path, 'Sistema_POS.exe.bak-1796050157123'))
+          .writeAsStringSync('old_exe');
+      File(p.join(tempDir.path, 'data', 'flutter_windows.dll.bak-1796050157999'))
+        ..createSync(recursive: true)
+        ..writeAsStringSync('old_dll');
+      File(p.join(tempDir.path, 'app.so.ota_bak_1796050999'))
+          .writeAsStringSync('ota_bak');
+      File(p.join(tempDir.path, 'app.so.ota_tmp_1796050999'))
+          .writeAsStringSync('ota_tmp');
+      final envBackup = File(p.join(tempDir.path, '.env.backup'))
+        ..writeAsStringSync('DB_DATABASE=pos');
+      final prefsBak = File(p.join(tempDir.path, 'shared_preferences.json.bak'))
+        ..writeAsStringSync('{}');
+
+      final log = OtaLogger(tempDir.path);
+      final removed = cleanupResidualOtaBackupFiles(tempDir.path, log: log);
+
+      expect(removed, equals(4));
+      expect(envBackup.existsSync(), isTrue);
+      expect(prefsBak.existsSync(), isTrue);
+      expect(
+        File(p.join(tempDir.path, 'Sistema_POS.exe.bak-1796050157123'))
+            .existsSync(),
+        isFalse,
+      );
+      expect(
+        File(p.join(
+                tempDir.path, 'data', 'flutter_windows.dll.bak-1796050157999'))
+            .existsSync(),
+        isFalse,
+      );
+    });
+
+    test(
+        'ensureFrontendProcessStopped espera 5 chequeos y ejecuta taskkill /F /IM Sistema_POS.exe cuando queda instancia abierta',
+        () async {
+      final exeFile = File(p.join(tempDir.path, 'Sistema_POS.exe'))
+        ..writeAsStringSync('exe');
+      bool processAlive = true;
+      final commands = <String>[];
+      final log = OtaLogger(tempDir.path);
+
+      final unlocked = await ensureFrontendProcessStopped(
+        exeFile: exeFile,
+        log: log,
+        pollInterval: const Duration(milliseconds: 2),
+        postKillDelay: const Duration(milliseconds: 2),
+        gracefulChecks: 5,
+        lockChecker: (_) => processAlive,
+        processRunner: (exe, args, {workingDirectory, environment}) {
+          final cmd = '$exe ${args.join(' ')}';
+          commands.add(cmd);
+          if (exe == 'tasklist') {
+            return ProcessResult(
+              1,
+              0,
+              processAlive ? 'Sistema_POS.exe              11848 Console' : 'INFO: No tasks',
+              '',
+            );
+          }
+          if (exe == 'taskkill') {
+            processAlive = false;
+            return ProcessResult(2, 0, 'SUCCESS', '');
+          }
+          return ProcessResult(3, 0, '', '');
+        },
+      );
+
+      expect(unlocked, isTrue);
+      expect(commands, contains('taskkill /F /IM Sistema_POS.exe'));
+    });
+
+    test(
+        'relaunchFrontendDeElevated prioriza explorer.exe y cae en fallback directo si el shell no levanta Sistema_POS.exe',
+        () async {
+      final log = OtaLogger(tempDir.path);
+      final exePath = p.join(tempDir.path, 'Sistema_POS.exe');
+
+      // Caso 1: explorer.exe levanta Sistema_POS.exe al segundo sondeo -> NO usa fallback
+      int polls1 = 0;
+      bool fallbackCalled1 = false;
+      final okExplorer = await relaunchFrontendDeElevated(
+        exePath: exePath,
+        targetDir: tempDir.path,
+        log: log,
+        explorerExeOverride: r'C:\Windows\explorer.exe',
+        pollInterval: const Duration(milliseconds: 2),
+        verifyPolls: 4,
+        processRunner: (exe, args, {workingDirectory, environment}) {
+          if (exe.toLowerCase().endsWith('explorer.exe')) {
+            return ProcessResult(1, 0, '', '');
+          }
+          polls1++;
+          return ProcessResult(
+            2,
+            0,
+            polls1 >= 2 ? 'Sistema_POS.exe 4321 Console' : 'INFO: No tasks',
+            '',
+          );
+        },
+        detachedStarter: (_, _, _) async {
+          fallbackCalled1 = true;
+        },
+      );
+      expect(okExplorer, isTrue);
+      expect(fallbackCalled1, isFalse);
+
+      // Caso 2: explorer.exe no levanta proceso -> activa fallback directo garantizado
+      bool fallbackCalled2 = false;
+      final okFallback = await relaunchFrontendDeElevated(
+        exePath: exePath,
+        targetDir: tempDir.path,
+        log: log,
+        explorerExeOverride: r'C:\Windows\explorer.exe',
+        pollInterval: const Duration(milliseconds: 2),
+        verifyPolls: 2,
+        processRunner: (exe, args, {workingDirectory, environment}) {
+          return ProcessResult(1, 0, 'INFO: No tasks', '');
+        },
+        detachedStarter: (_, _, _) async {
+          fallbackCalled2 = true;
+        },
+      );
+      expect(okFallback, isTrue);
+      expect(fallbackCalled2, isTrue);
+    });
+
+    test(
+        'pruneDeletedFilesAndSaveManifest preserva channel en .ota_manifest.json y limpia ota_manifest.json suelto legado',
+        () {
+      final looseManifest = File(p.join(tempDir.path, 'ota_manifest.json'))
+        ..writeAsStringSync('{"version":"2.2.4","channel":"beta"}');
+      final manifestBytes = Uint8List.fromList(utf8.encode(jsonEncode({
+        'version': '2.2.4',
+        'component': 'frontend',
+        'scope': 'full',
+        'channel': 'beta',
+        'files': ['Sistema_POS.exe'],
+      })));
+
+      expect(extractChannelFromManifestBytes(manifestBytes), equals('beta'));
+
+      final log = OtaLogger(tempDir.path);
+      pruneDeletedFilesAndSaveManifest(
+        targetDir: tempDir.path,
+        newManifestBytes: manifestBytes,
+        log: log,
+      );
+
+      expect(looseManifest.existsSync(), isFalse);
+      final saved = jsonDecode(
+        File(p.join(tempDir.path, '.ota_manifest.json')).readAsStringSync(),
+      ) as Map<String, dynamic>;
+      expect(saved['channel'], equals('beta'));
+      expect(saved['version'], equals('2.2.4'));
+    });
+  });
 }

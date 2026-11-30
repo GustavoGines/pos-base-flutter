@@ -414,6 +414,7 @@ class _LoginScreenState extends State<LoginScreen> with SingleTickerProviderStat
         if (splitBrainVer == null) {
           final prefs = await SharedPreferences.getInstance();
           await prefs.remove(UpdateService.kPendingBackendOtaTargetPrefKey);
+          await prefs.remove(UpdateService.kPendingBackendOtaChannelHintPrefKey);
           OtaStartupChecker.clearState();
           setState(() => _autoSyncAttemptFailed = false);
           return;
@@ -436,6 +437,7 @@ class _LoginScreenState extends State<LoginScreen> with SingleTickerProviderStat
         if (completed == true && mounted) {
           final prefs = await SharedPreferences.getInstance();
           await prefs.remove(UpdateService.kPendingBackendOtaTargetPrefKey);
+          await prefs.remove(UpdateService.kPendingBackendOtaChannelHintPrefKey);
           OtaStartupChecker.clearState();
           setState(() {
             _autoSyncAttemptFailed = false;

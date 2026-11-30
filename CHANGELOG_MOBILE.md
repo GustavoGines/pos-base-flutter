@@ -2,6 +2,10 @@
 Todos los cambios notables de la aplicacion movil de Android estan documentados aqui.
 
 
+## [2.2.4] - 2026-11-30
+### Paridad de Versión v2.2.4 con Ecosistema Caja4U
+- Alineación de versión `v2.2.4` con Escritorio y Servidor Caja4U manteniendo interoperabilidad limpia con servidores en transición y estabilidad completa en Android 14 / 15 / 16.
+
 ## [2.2.3] - 2026-11-30
 ### Paridad de Versión v2.2.3 con Ecosistema Caja4U
 - Alineación de versión `v2.2.3` con Escritorio y Servidor Caja4U manteniendo estabilidad total en Android 14 / 15 / 16 y Bluetooth.

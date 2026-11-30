@@ -98,6 +98,9 @@ class BusinessSettings extends Equatable {
   final bool demoOnboardingDismissed;
   final bool isFreshEmptyStore;
   final String? demoSeededAt;
+  /// Verdadero cuando `/api/settings` proviene de un backend legado (`<= v1.8.5`)
+  /// que devuelve `license_key` cruda sin emitir `license_ota_token`.
+  final bool isLegacyBackendWithoutOtaToken;
 
   DateTime? get localLicenseExpiresAt => licenseExpiresAt?.toLocal();
 
@@ -473,6 +476,7 @@ class BusinessSettings extends Equatable {
     this.demoOnboardingDismissed = false,
     this.isFreshEmptyStore = false,
     this.demoSeededAt,
+    this.isLegacyBackendWithoutOtaToken = false,
     this.logoPath,
     this.logoUrl,
     this.globalWholesalePercentage = -15.0, // Hardcoded default based on common patterns
@@ -526,6 +530,7 @@ class BusinessSettings extends Equatable {
     demoOnboardingDismissed,
     isFreshEmptyStore,
     demoSeededAt,
+    isLegacyBackendWithoutOtaToken,
         logoPath,
         logoUrl,
         globalWholesalePercentage,

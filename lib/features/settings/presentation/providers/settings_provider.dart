@@ -194,10 +194,16 @@ class SettingsProvider with ChangeNotifier {
         debugPrint('=======================');
       }
       
-      // Iniciar el sistema de seguridad DRM
+      // Iniciar el sistema de seguridad DRM.
+      // Si el backend aún es legado (< v2.0.0 / sin license_ota_token o con Fase 2 OTA pendiente),
+      // evitamos disparar `POST /api/settings/license/sync` cada 3 minutos o en resume porque
+      // el backend v1.8.5 jamás poblará `license_ota_token` en BD hasta que corra la Fase 2 del OTA.
       await LicenseHeartbeatService().initialize(
         _settings,
-        onSyncRequested: () => syncLicenseWithServer(currentApiUrl, isSilent: true),
+        onSyncRequested: () async {
+          if (_shouldSkipAutomaticLegacyLicenseSync()) return;
+          await syncLicenseWithServer(currentApiUrl, isSilent: true);
+        },
       );
 
       // Hardware config migrado a LocalTerminalProvider (SharedPreferences por caja).
@@ -253,7 +259,10 @@ class SettingsProvider with ChangeNotifier {
       // Actualizar el Heartbeat con la nueva data (server_time, etc)
       await LicenseHeartbeatService().initialize(
         _settings,
-        onSyncRequested: () => syncLicenseWithServer(currentApiUrl, isSilent: true),
+        onSyncRequested: () async {
+          if (_shouldSkipAutomaticLegacyLicenseSync()) return;
+          await syncLicenseWithServer(currentApiUrl, isSilent: true);
+        },
       );
       
       notifyListeners();
@@ -767,9 +776,17 @@ class SettingsProvider with ChangeNotifier {
     }
   }
 
+  bool _shouldSkipAutomaticLegacyLicenseSync() {
+    if (_settings?.isLegacyBackendWithoutOtaToken == true) {
+      return true;
+    }
+    return UpdateService.isLocalBackendKnownPreV2();
+  }
+
   /// Sincronización silenciosa en background (Fallback si el local apaga PC y el cron falla)
   void _checkAndSyncSilentlyOnStartup() {
     if (!isLicenseActive) return;
+    if (_shouldSkipAutomaticLegacyLicenseSync()) return;
     
     final lastCheckStr = _settings!.lastLicenseCheck;
     bool needsSync = false;

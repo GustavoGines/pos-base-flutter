@@ -95,6 +95,7 @@ jobs:
             version   = $versionClean
             component = 'frontend'
             scope     = 'full'
+            channel   = 'beta'
             files     = @($manifestFiles)
           }
           $manifestJson = $manifestObj | ConvertTo-Json -Compress
