@@ -737,5 +737,85 @@ void main() {
       expect(saved['channel'], equals('beta'));
       expect(saved['version'], equals('2.2.4'));
     });
+
+    test(
+        'purgeBackendBootstrapCache (v2.2.6) elimina packages.php, services.php, config.php, routes*.php, *.tmp y ota_cache_stamp.txt preservando .gitignore',
+        () {
+      final cacheDir = Directory(p.join(tempDir.path, 'bootstrap', 'cache'))
+        ..createSync(recursive: true);
+      final gitignore = File(p.join(cacheDir.path, '.gitignore'))
+        ..writeAsStringSync('*\n!.gitignore\n');
+      final packagesPhp = File(p.join(cacheDir.path, 'packages.php'))
+        ..writeAsStringSync('<?php return ["laravel/pail" => []];');
+      final servicesPhp = File(p.join(cacheDir.path, 'services.php'))
+        ..writeAsStringSync(
+            '<?php return ["providers" => ["Laravel\\\\Pail\\\\PailServiceProvider"]];');
+      final configPhp = File(p.join(cacheDir.path, 'config.php'))
+        ..writeAsStringSync('<?php return [];');
+      final routesV7 = File(p.join(cacheDir.path, 'routes-v7.php'))
+        ..writeAsStringSync('<?php return [];');
+      final tmpManifest = File(p.join(cacheDir.path, 'services.php.tmp'))
+        ..writeAsStringSync('tmp');
+      final stampFile =
+          File(p.join(tempDir.path, 'storage', 'framework', 'ota_cache_stamp.txt'))
+            ..createSync(recursive: true)
+            ..writeAsStringSync('123|456|789');
+
+      final log = OtaLogger(tempDir.path);
+      final deleted = purgeBackendBootstrapCache(
+        targetDir: tempDir.path,
+        log: log,
+      );
+
+      expect(deleted, equals(6));
+      expect(gitignore.existsSync(), isTrue,
+          reason: '.gitignore dentro de bootstrap/cache debe conservarse');
+      expect(packagesPhp.existsSync(), isFalse);
+      expect(servicesPhp.existsSync(), isFalse);
+      expect(configPhp.existsSync(), isFalse);
+      expect(routesV7.existsSync(), isFalse);
+      expect(tmpManifest.existsSync(), isFalse);
+      expect(stampFile.existsSync(), isFalse);
+    });
+
+    test(
+        'extractArchiveDifferentially (v2.2.6) reporta progreso continuo cada 500 entradas incluso cuando todas están sin cambios',
+        () {
+      final entries = <String, List<int>>{};
+      final body = utf8.encode('<?php // unchanged vendor file');
+      for (int i = 1; i <= 505; i++) {
+        final rel = 'vendor/pkg/file_$i.php';
+        File(p.join(tempDir.path, 'vendor', 'pkg', 'file_$i.php'))
+          ..createSync(recursive: true)
+          ..writeAsBytesSync(body);
+        entries[rel] = body;
+      }
+
+      final archive = _buildDecodedZipArchive(entries);
+      final log = OtaLogger(tempDir.path);
+      log.writeHeader(
+        component: 'backend',
+        version: '2.2.6',
+        zipPath: 'update_backend_v2.2.6.zip',
+        targetDir: tempDir.path,
+      );
+      final stats = extractArchiveDifferentially(
+        archive: archive,
+        targetDir: tempDir.path,
+        component: 'backend',
+        log: log,
+      );
+
+      expect(stats.extractionOk, isTrue);
+      expect(stats.filesUnchanged, equals(505));
+      expect(stats.filesExtracted, equals(0));
+
+      final logContent =
+          File(p.join(tempDir.path, 'updater_log.txt')).readAsStringSync();
+      expect(
+        logContent,
+        contains('→ Verificando paquete: 500 / 505 entradas (0 actualizados, 500 sin cambios)...'),
+      );
+    });
   });
 }

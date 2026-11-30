@@ -425,6 +425,29 @@ class _LoginScreenState extends State<LoginScreen> with SingleTickerProviderStat
       }
 
       if (targetBackend != null && mounted) {
+        Future<void> syncCompletedUiRefresh() async {
+          final prefs = await SharedPreferences.getInstance();
+          await prefs.remove(UpdateService.kPendingBackendOtaTargetPrefKey);
+          await prefs.remove(UpdateService.kPendingBackendOtaChannelHintPrefKey);
+          OtaStartupChecker.clearState();
+          if (mounted) {
+            setState(() {
+              _localServerSplitBrainBackendVersion = null;
+              _backendUpdate = null;
+              _autoSyncAttemptFailed = false;
+              _errorDetail = null;
+            });
+          }
+          try {
+            if (mounted) {
+              await context.read<SettingsProvider>().loadSettings(isSilent: true);
+            }
+          } catch (_) {}
+          if (mounted) {
+            await _checkForUpdates();
+          }
+        }
+
         final completed = await showDialog<bool>(
           context: context,
           barrierDismissible: false,
@@ -432,21 +455,14 @@ class _LoginScreenState extends State<LoginScreen> with SingleTickerProviderStat
             updateInfo: targetBackend!,
             autoStart: true,
             bridgeFromVersion: splitBrainVer,
+            onBackendSyncCompleted: syncCompletedUiRefresh,
           ),
         );
         if (completed == true && mounted) {
-          final prefs = await SharedPreferences.getInstance();
-          await prefs.remove(UpdateService.kPendingBackendOtaTargetPrefKey);
-          await prefs.remove(UpdateService.kPendingBackendOtaChannelHintPrefKey);
-          OtaStartupChecker.clearState();
-          setState(() {
-            _autoSyncAttemptFailed = false;
-            _errorDetail = null;
+          await syncCompletedUiRefresh();
+          WidgetsBinding.instance.addPostFrameCallback((_) {
+            if (mounted) _keyboardFocus.requestFocus();
           });
-          try {
-            await context.read<SettingsProvider>().loadSettings(isSilent: true);
-          } catch (_) {}
-          await _checkForUpdates();
         } else if (mounted) {
           setState(() {
             _autoSyncAttemptFailed = true;

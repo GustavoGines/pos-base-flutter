@@ -219,6 +219,14 @@ void main(List<String> args) async {
           final artisanPath = p.join(targetDir, 'artisan');
 
           if (extractionOk) {
+            // CRÍTICO: Purgar bootstrap/cache/*.php (packages.php, services.php, config.php, routes*.php)
+            // con dart:io puro ANTES de invocar `php artisan`, impidiendo el fallo
+            // `Class "Laravel\Pail\PailServiceProvider" not found` al actualizar desde v1.8.5.
+            purgeBackendBootstrapCache(
+              targetDir: targetDir,
+              log: log,
+            );
+
             createPreMigrationDatabaseBackup(
               targetDir: targetDir,
               version: version,
@@ -226,19 +234,24 @@ void main(List<String> args) async {
             );
 
             final publicStoragePath = p.join(targetDir, 'public', 'storage');
-            final hasStorageLink =
-                FileSystemEntity.typeSync(publicStoragePath, followLinks: false) !=
-                    FileSystemEntityType.notFound;
+            final hasStorageLink = FileSystemEntity.typeSync(
+                    publicStoragePath,
+                    followLinks: false) !=
+                FileSystemEntityType.notFound;
 
+            // NOTA: NO ejecutar `php artisan optimize` al final; en Laragon/Windows
+            // `public/index.php` y `artisan` mantienen sin cachear `config.php` y `routes*.php`
+            // para respetar `.env` en vivo y evitar colisiones de archivos estáticos.
             final commands = <List<String>>[
               [phpExe, artisanPath, 'optimize:clear'],
+              [phpExe, artisanPath, 'package:discover', '--ansi'],
               [phpExe, artisanPath, 'migrate', '--force'],
               if (!hasStorageLink) [phpExe, artisanPath, 'storage:link'],
-              [phpExe, artisanPath, 'optimize'],
             ];
 
             for (final cmd in commands) {
               final cmdString = cmd.join(' ');
+              final bool isStorageLinkCmd = cmd.last == 'storage:link';
               log.log('Ejecutando: $cmdString');
               try {
                 final result = Process.runSync(
@@ -247,15 +260,26 @@ void main(List<String> args) async {
                   workingDirectory: targetDir,
                   environment: phpEnv.isNotEmpty ? phpEnv : null,
                 );
-                if (result.stdout.toString().trim().isNotEmpty) {
-                  log.log('  STDOUT: ${result.stdout.toString().trim()}');
+                final outText = result.stdout.toString().trim();
+                final errText = result.stderr.toString().trim();
+                if (outText.isNotEmpty) {
+                  log.log('  STDOUT: $outText');
                 }
-                if (result.stderr.toString().trim().isNotEmpty) {
-                  log.err('  STDERR: ${result.stderr.toString().trim()}');
+                if (errText.isNotEmpty) {
+                  log.err('  STDERR: $errText');
                 }
                 if (result.exitCode != 0) {
-                  hasError = true;
-                  log.err('  $cmdString retornó exitCode=${result.exitCode}');
+                  final combinedLower = '$outText $errText'.toLowerCase();
+                  if (isStorageLinkCmd &&
+                      (combinedLower.contains('already exists') ||
+                          combinedLower.contains('ya existe'))) {
+                    log.log(
+                        '  $cmdString: enlace public/storage ya existente (OK).');
+                  } else {
+                    hasError = true;
+                    log.err(
+                        '  $cmdString retornó exitCode=${result.exitCode}');
+                  }
                 } else {
                   log.log('  $cmdString: OK');
                 }

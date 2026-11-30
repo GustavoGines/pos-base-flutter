@@ -2,6 +2,11 @@
 Todos los cambios notables de la aplicación de caja (Flutter/Windows/Android) están documentados aquí.
 
 
+## [2.2.6] - 2026-11-30
+### Cierre Limpio de Fase 2 OTA (`v1.8.5 -> v2.2.6`), Consola Oculta en Backend y Progreso Continuo
+- **Purga Previa de `bootstrap/cache` en `updater.exe`:** Eliminación en `dart:io` puro de manifiestos cacheados previos (`packages.php`, `services.php`, `config.php`, `routes*.php`) antes de invocar `php artisan`, evitando bloqueos por paquetes de desarrollo heredados (`Laravel\Pail`) al migrar desde `v1.8.5`.
+- **Ejecución Oculta del Servidor y Confirmación en Pantalla:** El actualizador del Servidor Local corre en segundo plano (`-WindowStyle Hidden`) sin ventana negra sobre la app, reporta avance continuo cada `500` entradas verificadas y al finalizar actualiza la vista a `AL DÍA` mostrando la confirmación de instalación exitosa con botón directo `Continuar al Sistema`.
+
 ## [2.2.5] - 2026-11-30
 ### Reputación Limpia de `updater.exe` ante Windows Defender y Diagnóstico Win32 Exacto en Fase 2
 - **Ejecutable `updater.exe` 100% `dart:io` Puro (Cero Falsos Positivos AV):** Eliminación de invocaciones externas innecesarias (`Unblock-File` con `-ExecutionPolicy Bypass`, `taskkill` y `explorer.exe`) dentro de `updater.exe`, restaurando el relanzamiento nativo limpio de `v2.2.3` y la limpieza de respaldos `.bak-*` en Dart puro verificada con `MpCmdRun.exe` (`0 threats found`).

@@ -412,21 +412,36 @@ OtaExtractionStats extractArchiveDifferentially({
   final Map<String, String> sessionBackups = <String, String>{};
   final List<String> newlyCreatedFiles = <String>[];
   final String sessionTag = DateTime.now().millisecondsSinceEpoch.toString();
+  final int totalEntries = archive.length;
+  int processedEntries = 0;
+
+  void logProgressTickIfNeeded() {
+    if (processedEntries > 0 && processedEntries % 500 == 0) {
+      log.log(
+        '  → Verificando paquete: $processedEntries / $totalEntries entradas '
+        '($filesExtracted actualizados, $filesUnchanged sin cambios)...',
+        forceFlush: true,
+      );
+    }
+  }
 
   log.setBufferedMode(true);
 
   try {
     for (final file in archive) {
+      processedEntries++;
       final rawName = file.name;
       final normName = normalizeRelativeOtaPath(rawName);
       if (normName.isEmpty) {
         file.clear();
+        logProgressTickIfNeeded();
         continue;
       }
 
       if (!isSafeRelativeOtaPath(targetDir, normName)) {
         log.err('Ruta insegura bloqueada (Zip-Slip protection): $rawName');
         file.clear();
+        logProgressTickIfNeeded();
         continue;
       }
 
@@ -438,6 +453,7 @@ OtaExtractionStats extractArchiveDifferentially({
             lowerName == '.ota_manifest.json') {
           newManifestBytes = Uint8List.fromList(file.content);
           file.clear();
+          logProgressTickIfNeeded();
           continue;
         }
 
@@ -445,6 +461,7 @@ OtaExtractionStats extractArchiveDifferentially({
         if (component == 'backend' && lowerName == 'public/version.txt') {
           deferredVersionTxtBytes = Uint8List.fromList(file.content);
           file.clear();
+          logProgressTickIfNeeded();
           continue;
         }
 
@@ -454,22 +471,30 @@ OtaExtractionStats extractArchiveDifferentially({
             lowerName == 'updater.exe') {
           filesUnchanged++;
           file.clear();
+          logProgressTickIfNeeded();
           continue;
         }
 
         final filePath = p.join(targetDir, normName);
         final outFile = File(filePath);
+        final FileStat existingStat = outFile.statSync();
+        final bool existedBefore =
+            existingStat.type != FileSystemEntityType.notFound;
 
-        // 4. Comparación diferencial rápida por tamaño + CRC-32 ANTES de descomprimir
-        if (outFile.existsSync() && file.crc32 != null) {
+        // 4. Comparación diferencial rápida: solo leemos el archivo en disco para CRC-32
+        //    si ya existe como archivo y su tamaño coincide exactamente con el del ZIP.
+        //    Si no existe o difiere en tamaño, escribimos directamente sin leer el viejo.
+        if (existedBefore &&
+            existingStat.type == FileSystemEntityType.file &&
+            existingStat.size == file.size &&
+            file.crc32 != null) {
           try {
-            if (outFile.lengthSync() == file.size) {
-              final localCrc = getCrc32(outFile.readAsBytesSync());
-              if (localCrc == file.crc32) {
-                filesUnchanged++;
-                file.clear();
-                continue;
-              }
+            final localCrc = getCrc32(outFile.readAsBytesSync());
+            if (localCrc == file.crc32) {
+              filesUnchanged++;
+              file.clear();
+              logProgressTickIfNeeded();
+              continue;
             }
           } catch (_) {
             // Si no se pudo leer para CRC, continuamos con extracción normal
@@ -481,7 +506,6 @@ OtaExtractionStats extractArchiveDifferentially({
         final data = file.content;
         final isBinary =
             lowerName.endsWith('.exe') || lowerName.endsWith('.dll');
-        final bool existedBefore = outFile.existsSync();
         final String tmpPath = '$filePath.ota_tmp_$sessionTag';
         final File tmpFile = File(tmpPath);
 
@@ -513,6 +537,7 @@ OtaExtractionStats extractArchiveDifferentially({
               '  No se pudo escribir archivo temporal para $normName ($lastWriteErr)');
           filesSkipped++;
           file.clear();
+          logProgressTickIfNeeded();
           continue;
         }
 
@@ -571,6 +596,7 @@ OtaExtractionStats extractArchiveDifferentially({
           filesSkipped++;
         }
         file.clear();
+        logProgressTickIfNeeded();
       } else {
         // Es un directorio
         final dirPath = p.join(targetDir, normName);
@@ -579,6 +605,7 @@ OtaExtractionStats extractArchiveDifferentially({
         } catch (e) {
           log.err('Error creando directorio $normName: $e');
         }
+        logProgressTickIfNeeded();
       }
     }
 
@@ -831,6 +858,51 @@ int cleanupResidualOtaBackupFiles(String dirPath, {OtaLogger? log}) {
     log?.log('Advertencia limpiando respaldos residuales en $dirPath: $e');
   }
   return removed;
+}
+
+/// Elimina con `dart:io` puro todos los manifiestos y cachés compilados previos dentro de
+/// `<targetDir>/bootstrap/cache/` (`packages.php`, `services.php`, `config.php`, `routes*.php`,
+/// `events.php`, `*.tmp`, preservando `.gitignore`) y `<targetDir>/storage/framework/ota_cache_stamp.txt`
+/// ANTES de invocar `php artisan`, evitando que `artisan` aborte al cargar proveedores `require-dev`
+/// eliminados como `Laravel\Pail\PailServiceProvider` en saltos desde `v1.8.5`.
+int purgeBackendBootstrapCache({
+  required String targetDir,
+  required OtaLogger log,
+}) {
+  int deleted = 0;
+  try {
+    final cacheDir = Directory(p.join(targetDir, 'bootstrap', 'cache'));
+    if (cacheDir.existsSync()) {
+      for (final entity in cacheDir.listSync(followLinks: false)) {
+        if (entity is! File) continue;
+        final name = p.basename(entity.path).toLowerCase();
+        if (name == '.gitignore') continue;
+        if (name.endsWith('.php') || name.endsWith('.tmp')) {
+          try {
+            entity.deleteSync();
+            deleted++;
+          } catch (_) {}
+        }
+      }
+    }
+
+    final stampFile =
+        File(p.join(targetDir, 'storage', 'framework', 'ota_cache_stamp.txt'));
+    if (stampFile.existsSync()) {
+      try {
+        stampFile.deleteSync();
+        deleted++;
+      } catch (_) {}
+    }
+
+    log.log(
+      'Manifiestos previos de bootstrap/cache eliminados antes de ejecutar artisan ($deleted archivo(s)).',
+      forceFlush: true,
+    );
+  } catch (e) {
+    log.log('Advertencia limpiando bootstrap/cache previo: $e');
+  }
+  return deleted;
 }
 
 /// Reconcilia de forma determinista el mapa de preferencias legadas (`com.example\frontend_desktop`)

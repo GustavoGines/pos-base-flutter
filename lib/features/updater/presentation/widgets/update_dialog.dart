@@ -24,6 +24,10 @@ class UpdateDialog extends StatefulWidget {
   /// Si no es null, indica que este diálogo está ejecutando automáticamente la Fase 2
   /// (continuación integral del Servidor Local desde `bridgeFromVersion` hacia `updateInfo.version`).
   final String? bridgeFromVersion;
+  /// Callback opcional disparado inmediatamente cuando la actualización del Servidor Local
+  /// finaliza con éxito y verifica la nueva versión en `/api/version-check`, permitiendo
+  /// refrescar la pantalla subyacente antes de que el usuario cierre el aviso de confirmación.
+  final Future<void> Function()? onBackendSyncCompleted;
 
   const UpdateDialog({
     super.key,
@@ -31,6 +35,7 @@ class UpdateDialog extends StatefulWidget {
     this.isFullSystemUpdate = false,
     this.autoStart = false,
     this.bridgeFromVersion,
+    this.onBackendSyncCompleted,
   });
 
   /// Determina si la URL de la API (`pos_api`) apunta a ESTA misma computadora
@@ -464,8 +469,10 @@ class _UpdateDialogState extends State<UpdateDialog> {
             success = resultRaw == 'SUCCESS';
           }
           if (success) {
-            finalStatus =
-                '✅ Servidor actualizado exitosamente a v${widget.updateInfo.version}.';
+            finalStatus = (widget.bridgeFromVersion != null &&
+                    widget.bridgeFromVersion!.trim().isNotEmpty)
+                ? '✅ ¡Actualización integral a v${widget.updateInfo.version} instalada correctamente! La App, el Servidor Local y la Base de Datos ya están sincronizados y listos para operar.'
+                : '✅ Servidor actualizado exitosamente a v${widget.updateInfo.version}.';
           } else if (failureReason == 'UAC_CANCELLED') {
             finalStatus =
                 '⚠️ Se canceló el permiso de Administrador (UAC). Aceptá el permiso al reintentar para completar la actualización del Servidor Local.';
@@ -511,7 +518,14 @@ class _UpdateDialogState extends State<UpdateDialog> {
           try {
             if (resultFile.existsSync()) resultFile.deleteSync();
           } catch (_) {}
-          unawaited(UpdateService().checkUpdate(throwErrors: false));
+          try {
+            await UpdateService().checkUpdate(throwErrors: false);
+          } catch (_) {}
+          if (widget.onBackendSyncCompleted != null) {
+            try {
+              await widget.onBackendSyncCompleted!();
+            } catch (_) {}
+          }
         }
 
         if (mounted) {
@@ -523,15 +537,6 @@ class _UpdateDialogState extends State<UpdateDialog> {
             _backendLog = fullLog;
             _showLog = !success; // Auto-expandir log si hay error
           });
-
-          // En modo auto-continuación manos libres (Fase 2), cerrar automáticamente el modal
-          // tras 1.2s de confirmación exitosa para dejar el Login listo sin requerir clic manual.
-          if (success && widget.autoStart) {
-            await Future.delayed(const Duration(milliseconds: 1200));
-            if (mounted && Navigator.of(context).canPop()) {
-              Navigator.of(context).pop(true);
-            }
-          }
         }
       }
     } catch (e) {
@@ -590,8 +595,11 @@ class _UpdateDialogState extends State<UpdateDialog> {
     // Para incluir una ' dentro de ese string se duplica ('').
     String psQ(String s) => s.replaceAll("'", "''");
 
+    final String psWindowStyle =
+        componentArg == 'backend' ? 'Hidden' : 'Normal';
+
     final String ps1Content = [
-      '# OTA Launcher — Elevado con UAC (Frontend y Backend), consola visible con QuickEdit desactivado por FFI',
+      '# OTA Launcher — Frontend con consola visible; Backend oculto en segundo plano (seguimiento integrado en UI)',
       "\$updaterFile = '${psQ(updaterPath)}'",
       "\$utf8NoBom = New-Object System.Text.UTF8Encoding(\$false)",
       "\$logTarget = Join-Path '${psQ(targetDir)}' 'updater_log.txt'",
@@ -610,7 +618,7 @@ class _UpdateDialogState extends State<UpdateDialog> {
       "}",
       "\$argStr = '--component=$componentArg \"--target-dir=${psQ(targetDir)}\" \"--zip-path=${psQ(zipPath)}\"'",
       "try {",
-      "  Start-Process -FilePath \$updaterFile -ArgumentList \$argStr -WorkingDirectory '${psQ(updaterDir)}' -WindowStyle Normal -Verb RunAs -ErrorAction Stop",
+      "  Start-Process -FilePath \$updaterFile -ArgumentList \$argStr -WorkingDirectory '${psQ(updaterDir)}' -WindowStyle $psWindowStyle -Verb RunAs -ErrorAction Stop",
       "} catch {",
       "  \$win32Code = \$null",
       "  if (\$_.Exception.InnerException -and \$_.Exception.InnerException.PSObject.Properties['NativeErrorCode']) {",
@@ -721,18 +729,26 @@ class _UpdateDialogState extends State<UpdateDialog> {
           ? (!_isDownloading && !_isComplete ? true : _isComplete)
           : !_isDownloading,
       child: AppModalShell(
-        title: isBridgeContinuation
-            ? 'Finalizando Actualización Integral'
-            : _isFull
-                ? 'Actualización del Sistema'
-                : 'Actualización Disponible',
-        subtitle: isBridgeContinuation
-            ? componentLabel
-            : '$componentLabel • Versión ${widget.updateInfo.version}',
-        icon: _isFull ? Icons.system_update_rounded : componentIcon,
-        accent: _isFull
-            ? AppModalAccent.indigo
-            : (_isFrontend ? AppModalAccent.blue : AppModalAccent.teal),
+        title: _isComplete
+            ? '¡Actualización Instalada!'
+            : (isBridgeContinuation
+                ? 'Finalizando Actualización Integral'
+                : _isFull
+                    ? 'Actualización del Sistema'
+                    : 'Actualización Disponible'),
+        subtitle: _isComplete
+            ? 'Versión ${widget.updateInfo.version} lista para operar'
+            : (isBridgeContinuation
+                ? componentLabel
+                : '$componentLabel • Versión ${widget.updateInfo.version}'),
+        icon: _isComplete
+            ? Icons.check_circle_rounded
+            : (_isFull ? Icons.system_update_rounded : componentIcon),
+        accent: _isComplete
+            ? AppModalAccent.emerald
+            : (_isFull
+                ? AppModalAccent.indigo
+                : (_isFrontend ? AppModalAccent.blue : AppModalAccent.teal)),
         showCloseButton: !_isDownloading && !widget.updateInfo.isCritical,
         onClose: () => Navigator.of(context).pop(_isComplete),
         compact: true,
@@ -982,19 +998,26 @@ class _UpdateDialogState extends State<UpdateDialog> {
           ],
         ),
         footerActions: [
-          if (!_isDownloading)
+          if (!_isDownloading && !_isComplete)
             TextButton(
-              onPressed: () => Navigator.of(context).pop(_isComplete),
-              child: Text(
-                _isComplete ? 'FINALIZAR' : 'Cerrar',
-                style: TextStyle(
-                  color: _isComplete
-                      ? componentColor
-                      : AppColors.textSecondary,
-                  fontWeight:
-                      _isComplete ? FontWeight.bold : FontWeight.normal,
+              onPressed: () => Navigator.of(context).pop(false),
+              child: const Text(
+                'Cerrar',
+                style: TextStyle(color: AppColors.textSecondary),
+              ),
+            ),
+          if (!_isDownloading && _isComplete)
+            FilledButton.icon(
+              onPressed: () => Navigator.of(context).pop(true),
+              style: FilledButton.styleFrom(
+                backgroundColor: Colors.green.shade600,
+                foregroundColor: Colors.white,
+                shape: RoundedRectangleBorder(
+                  borderRadius: BorderRadius.circular(10),
                 ),
               ),
+              icon: const Icon(Icons.check_circle_outline_rounded, size: 18),
+              label: const Text('CONTINUAR AL SISTEMA'),
             ),
           if (!_isDownloading && !_isComplete)
             FilledButton.icon(
