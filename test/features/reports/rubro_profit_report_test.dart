@@ -873,5 +873,49 @@ void main() {
       expect(find.text('Reportes Generales'), findsOneWidget);
       expect(find.text('🏛️ IVA / Impositivo'), findsOneWidget);
     });
+
+    testWidgets('ReportsScreen tab bar displays 🏛️ IVA / Impositivo when demoModeActive is true even if taxCondition is not yet set', (tester) async {
+      tester.view.physicalSize = const Size(1200, 900);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(() {
+        tester.view.resetPhysicalSize();
+        tester.view.resetDevicePixelRatio();
+      });
+
+      final demoSettings = const BusinessSettings(
+        licensePlanType: 'pro',
+        demoModeActive: true,
+        taxCondition: null,
+        features: FeatureFlags(multiRubro: true, advancedReports: true),
+      );
+      final demoSettingsProv = FakeSettingsProvider(settings: demoSettings);
+
+      final mockClient = MockClient((request) async {
+        return http.Response(jsonEncode({'data': [], 'previous_period': {}, 'daily_evolution': []}), 200, headers: {'content-type': 'application/json'});
+      });
+      final dataSource = ReportsRemoteDataSource(baseUrl: 'http://localhost/api', client: mockClient);
+      final reportsProv = ReportsProvider(dataSource: dataSource);
+
+      await tester.pumpWidget(
+        MultiProvider(
+          providers: [
+            ChangeNotifierProvider<SettingsProvider>.value(value: demoSettingsProv),
+            ChangeNotifierProvider<ReportsProvider>.value(value: reportsProv),
+            ChangeNotifierProvider<CheckProvider>.value(value: FakeCheckProvider()),
+            ChangeNotifierProvider<InventoryAlertsProvider>.value(value: FakeInventoryAlertsProvider()),
+            ChangeNotifierProvider<LocalTerminalProvider>.value(value: FakeLocalTerminalProvider()),
+            ChangeNotifierProvider<AuthProvider>.value(value: FakeAuthProvider()),
+          ],
+          child: const MaterialApp(
+            home: ReportsScreen(),
+          ),
+        ),
+      );
+
+      await tester.pumpAndSettle();
+
+      expect(find.text('Reportes Generales'), findsOneWidget);
+      expect(find.text('🏛️ IVA / Impositivo'), findsOneWidget);
+    });
   });
 }

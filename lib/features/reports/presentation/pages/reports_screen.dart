@@ -37,10 +37,11 @@ class _ReportsScreenState extends State<ReportsScreen>
     super.initState();
     final settingsProv = context.read<SettingsProvider>();
     final features = settingsProv.features;
-    final isResponsableInscripto = settingsProv.settings?.isResponsableInscripto ?? false;
+    final showVatTab = (settingsProv.settings?.isResponsableInscripto ?? false) ||
+        (settingsProv.settings?.demoModeActive ?? false);
     _currentTabCount = _calculateTabCount(
       features,
-      isResponsableInscripto: isResponsableInscripto,
+      isResponsableInscripto: showVatTab,
     );
 
     _tabController = TabController(length: _currentTabCount, vsync: this);
@@ -69,10 +70,11 @@ class _ReportsScreenState extends State<ReportsScreen>
     super.didChangeDependencies();
     final settingsProv = context.watch<SettingsProvider>();
     final features = settingsProv.features;
-    final isResponsableInscripto = settingsProv.settings?.isResponsableInscripto ?? false;
+    final showVatTab = (settingsProv.settings?.isResponsableInscripto ?? false) ||
+        (settingsProv.settings?.demoModeActive ?? false);
     final newCount = _calculateTabCount(
       features,
-      isResponsableInscripto: isResponsableInscripto,
+      isResponsableInscripto: showVatTab,
     );
     if (newCount != _currentTabCount) {
       _currentTabCount = newCount;
@@ -141,7 +143,9 @@ class _ReportsScreenState extends State<ReportsScreen>
   Widget build(BuildContext context) {
     final settingsProv = context.watch<SettingsProvider>();
     final features = settingsProv.features;
-    final isResponsableInscripto = settingsProv.settings?.isResponsableInscripto ?? false;
+    final isResponsableInscripto =
+        (settingsProv.settings?.isResponsableInscripto ?? false) ||
+            (settingsProv.settings?.demoModeActive ?? false);
     final hasExpenses = features.expenses;
     final hasInternalConsumption = features.currentAccounts;
     final hasMultiRubro = features.multiRubro;
@@ -1784,8 +1788,12 @@ class _MonthlyBalanceTabState extends State<_MonthlyBalanceTab> {
                       ? '\$${provider.balanceTotalOutflows.toCurrency()}'
                       : '\$${provider.balanceTotalCost.toCurrency()}',
                   subtitle: hasExpenses
-                      ? 'Mercadería \$${provider.balanceTotalCost.toCurrency()} + Gastos \$${provider.balanceTotalExpenses.toCurrency()}'
-                      : null,
+                      ? (provider.balanceTotalFreightInCost > 0.009
+                          ? 'Mercadería \$${provider.balanceTotalCost.toCurrency()} (incl. \$${provider.balanceTotalFreightInCost.toCurrency()} flete) + Gastos \$${provider.balanceTotalExpenses.toCurrency()}'
+                          : 'Mercadería \$${provider.balanceTotalCost.toCurrency()} + Gastos \$${provider.balanceTotalExpenses.toCurrency()}')
+                      : (provider.balanceTotalFreightInCost > 0.009
+                          ? 'Incl. \$${provider.balanceTotalFreightInCost.toCurrency()} de flete en mercadería vendida'
+                          : null),
                   icon: Icons.shopping_cart_checkout,
                   color: Colors.red.shade600,
                   bgColor: Colors.red.shade50,

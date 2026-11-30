@@ -12,6 +12,10 @@ class ProductModel extends Product {
     super.barcode,
     required super.internalCode,
     required super.costPrice,
+    super.baseCostPrice,
+    super.supplierFreightCost,
+    super.supplierFreightMode,
+    super.supplierFreightRawValue,
     required super.sellingPrice,
     super.priceWholesale, // [hardware_store]
     super.priceCard,      // [hardware_store]
@@ -56,6 +60,11 @@ class ProductModel extends Product {
     String? barcode,
     String? internalCode,
     double? costPrice,
+    double? baseCostPrice,
+    double? supplierFreightCost,
+    String? supplierFreightMode,
+    double? supplierFreightRawValue,
+    bool clearFreightBreakdown = false,
     double? sellingPrice,
     double? priceWholesale, // [hardware_store]
     double? priceCard,      // [hardware_store]
@@ -109,6 +118,17 @@ class ProductModel extends Product {
       barcode: barcode ?? this.barcode,
       internalCode: internalCode ?? this.internalCode,
       costPrice: costPrice ?? this.costPrice,
+      baseCostPrice:
+          clearFreightBreakdown ? null : (baseCostPrice ?? this.baseCostPrice),
+      supplierFreightCost: clearFreightBreakdown
+          ? null
+          : (supplierFreightCost ?? this.supplierFreightCost),
+      supplierFreightMode: clearFreightBreakdown
+          ? null
+          : (supplierFreightMode ?? this.supplierFreightMode),
+      supplierFreightRawValue: clearFreightBreakdown
+          ? null
+          : (supplierFreightRawValue ?? this.supplierFreightRawValue),
       sellingPrice: sellingPrice ?? this.sellingPrice,
       priceWholesale: priceWholesale ?? this.priceWholesale, // [hardware_store]
       priceCard: priceCard ?? this.priceCard,                 // [hardware_store]
@@ -231,6 +251,11 @@ class ProductModel extends Product {
       barcode: json['barcode']?.toString(),
       internalCode: json['internal_code']?.toString() ?? '',
       costPrice: _resolveComboAwareCost(json, parsedCombo),
+      baseCostPrice: _parseOptionalDouble(json['base_cost_price']),
+      supplierFreightCost: _parseOptionalDouble(json['supplier_freight_cost']),
+      supplierFreightMode: _parseOptionalString(json['supplier_freight_mode']),
+      supplierFreightRawValue:
+          _parseOptionalDouble(json['supplier_freight_raw_value']),
       sellingPrice: double.tryParse(json['selling_price']?.toString() ?? '0') ?? 0.0,
       // [hardware_store] Precios opcionales — null si no vienen del backend
       priceWholesale: json['price_wholesale'] != null && json['price_wholesale'].toString() != 'null'
@@ -315,6 +340,14 @@ class ProductModel extends Product {
     final str = raw.toString().trim();
     if (str.isEmpty || str.toLowerCase() == 'null') return null;
     return str;
+  }
+
+  static double? _parseOptionalDouble(dynamic raw) {
+    if (raw == null) return null;
+    if (raw is num) return raw.toDouble();
+    final str = raw.toString().trim();
+    if (str.isEmpty || str.toLowerCase() == 'null') return null;
+    return double.tryParse(str);
   }
 
   static Map<String, dynamic>? parseCalcConfig(dynamic raw) {

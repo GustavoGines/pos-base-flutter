@@ -15,6 +15,7 @@ import 'package:frontend_desktop/core/config/app_config.dart';
 import 'package:frontend_desktop/core/utils/afip_fiscal_pdf_service.dart';
 import 'package:frontend_desktop/features/settings/data/models/business_settings_model.dart';
 import 'package:frontend_desktop/features/settings/data/repositories/settings_repository_impl.dart';
+import 'package:frontend_desktop/features/updater/data/services/mobile_update_service.dart';
 import 'package:frontend_desktop/features/updater/data/services/update_service.dart';
 
 class SettingsProvider with ChangeNotifier {
@@ -669,7 +670,11 @@ class SettingsProvider with ChangeNotifier {
         if (_settings != null) {
           await LicenseHeartbeatService().updateLastSync(_settings!);
         }
-        unawaited(UpdateService().checkUpdate(throwErrors: false));
+        if (AppConfig.isMobile) {
+          unawaited(MobileUpdateService.checkForUpdate());
+        } else {
+          unawaited(UpdateService().checkUpdate(throwErrors: false));
+        }
         
         return plan;
       } else if (response.statusCode == 404) {
@@ -726,7 +731,11 @@ class SettingsProvider with ChangeNotifier {
           await LicenseHeartbeatService().updateLastSync(_settings!);
         }
         if (!isSilent) {
-          unawaited(UpdateService().checkUpdate(throwErrors: false));
+          if (AppConfig.isMobile) {
+            unawaited(MobileUpdateService.checkForUpdate());
+          } else {
+            unawaited(UpdateService().checkUpdate(throwErrors: false));
+          }
         }
       } else if (response.statusCode == 404) {
         throw Exception('Error de conexión: No se encontró el servidor. Verifica la URL configurada.');

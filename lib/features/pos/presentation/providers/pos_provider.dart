@@ -3,6 +3,7 @@ import 'package:printing/printing.dart';
 import 'package:flutter/material.dart';
 import '../../domain/entities/cart_item.dart';
 import '../../domain/entities/payment_method.dart';
+import '../../domain/services/supplier_freight_calculator.dart';
 import '../../domain/usecases/process_sale_usecase.dart';
 import '../../domain/usecases/search_products_usecase.dart';
 import '../../domain/repositories/pos_repository.dart';
@@ -88,6 +89,8 @@ class CheckoutDraftState {
   final String shippingCostText;
   final String deliveryAddress;
   final Customer? selectedCustomer;
+  final String supplierFreightCostText;
+  final bool supplierFreightPassToCustomer;
 
   const CheckoutDraftState({
     required this.lines,
@@ -105,6 +108,24 @@ class CheckoutDraftState {
     required this.shippingCostText,
     required this.deliveryAddress,
     this.selectedCustomer,
+    this.supplierFreightCostText = '',
+    this.supplierFreightPassToCustomer = false,
+  });
+}
+
+class _CartItemPreGlobalFreightSnapshot {
+  final double? manualCostPrice;
+  final double? manualUnitPrice;
+  final double? manualSubtotal;
+  final double tempProductCost;
+  final double tempProductSelling;
+
+  const _CartItemPreGlobalFreightSnapshot({
+    required this.manualCostPrice,
+    required this.manualUnitPrice,
+    required this.manualSubtotal,
+    required this.tempProductCost,
+    required this.tempProductSelling,
   });
 }
 
@@ -137,6 +158,255 @@ class PosProvider with ChangeNotifier {
   // Borrador del modal de Desglose de Pago durante la misma venta
   CheckoutDraftState? _checkoutDraft;
   CheckoutDraftState? get checkoutDraft => _checkoutDraft;
+
+  // Costo global de flete de proveedor prorrateado sobre el carrito actual en Cobrar
+  final Map<CartItem, _CartItemPreGlobalFreightSnapshot>
+      _preGlobalFreightSnapshots = {};
+  double _checkoutSupplierFreightAmount = 0.0;
+  bool _checkoutSupplierFreightPassToCustomer = false;
+  bool _isRunningGlobalFreightGuard = false;
+
+  double get checkoutSupplierFreightAmount => _checkoutSupplierFreightAmount;
+  bool get checkoutSupplierFreightPassToCustomer =>
+      _checkoutSupplierFreightPassToCustomer;
+  bool get hasCheckoutSupplierFreight =>
+      _checkoutSupplierFreightAmount > 0.009;
+
+  /// Devuelve una copia aislada de [item] sin el prorrateo temporal de flete global
+  /// de `Cobrar`, para que `Ctrl+E` opere sobre los valores puros de la línea sin duplicar fletes.
+  CartItem itemSnapshotWithoutGlobalFreight(CartItem item) {
+    final snap = _preGlobalFreightSnapshots[item];
+    if (snap == null) return item;
+    final isTempOrNew =
+        item.isTemporary || item.saveToCatalog || item.product.id <= 0;
+    final restoredProduct = isTempOrNew
+        ? item.product.copyWith(
+            costPrice: snap.tempProductCost,
+            sellingPrice: snap.tempProductSelling,
+          )
+        : item.product;
+    return CartItem(
+      product: restoredProduct,
+      quantity: item.quantity,
+      activeTier: item.activeTier,
+      wholesaleFactor: item.wholesaleFactor,
+      cardFactor: item.cardFactor,
+      customFactor: item.customFactor,
+      customTierLabel: item.customTierLabel,
+      promotionalPrice: item.promotionalPrice,
+      promotionalLabel: item.promotionalLabel,
+      promotionalPeriodType: item.promotionalPeriodType,
+      agreedUnitPrice: item.agreedUnitPrice,
+      cardSurchargeOnOffersMode: item.cardSurchargeOnOffersMode,
+      discountTierOnOffersMode: item.discountTierOnOffersMode,
+      ignoreFixedPrices: item.ignoreFixedPrices,
+      isTemporary: item.isTemporary,
+      saveToCatalog: item.saveToCatalog,
+      customDescription: item.customDescription,
+      customDetails: item.customDetails,
+      manualUnitPrice: snap.manualUnitPrice,
+      manualCostPrice: snap.manualCostPrice,
+      manualSubtotal: snap.manualSubtotal,
+      hasManualIvaOverride: item.hasManualIvaOverride,
+      batchId: item.batchId,
+      batchCode: item.batchCode,
+      batchExpirationDate: item.batchExpirationDate,
+      supplierFreightPerUnit: item.supplierFreightPerUnit,
+      supplierFreightInputMode: item.supplierFreightInputMode,
+      supplierFreightInputValue: item.supplierFreightInputValue,
+      supplierFreightPriceImpact: item.supplierFreightPriceImpact,
+      globalSupplierFreightPerUnit: null,
+    );
+  }
+
+  void _restorePreGlobalFreightSnapshots() {
+    for (final cartIt in _cart) {
+      cartIt.globalSupplierFreightPerUnit = null;
+    }
+    if (_preGlobalFreightSnapshots.isEmpty) return;
+    for (final entry in _preGlobalFreightSnapshots.entries) {
+      final item = entry.key;
+      final snap = entry.value;
+      final isTempOrNew =
+          item.isTemporary || item.saveToCatalog || item.product.id <= 0;
+      if (isTempOrNew) {
+        item.product = item.product.copyWith(
+          costPrice: snap.tempProductCost,
+          sellingPrice: snap.tempProductSelling,
+        );
+      }
+      item.manualCostPrice = snap.manualCostPrice;
+      item.manualUnitPrice = snap.manualUnitPrice;
+      item.manualSubtotal = snap.manualSubtotal;
+      item.globalSupplierFreightPerUnit = null;
+    }
+    _preGlobalFreightSnapshots.clear();
+  }
+
+  /// Aplica (o revierte si [amount] <= 0) un costo global de flete de proveedor
+  /// prorrateándolo de forma idempotente entre los productos del carrito.
+  /// - Si [passToCustomer] es `false` (por defecto), solo incrementa el costo de venta
+  ///   de este ticket sin tocar el precio ni el total que paga el cliente.
+  /// - Si [passToCustomer] es `true`, traslada también ese importe al subtotal de los ítems
+  ///   cerrando al centavo exacto.
+  void applyCheckoutSupplierFreight(
+    double amount, {
+    required bool passToCustomer,
+    bool notify = true,
+  }) {
+    _restorePreGlobalFreightSnapshots();
+
+    final cleanAmount =
+        amount > 0.009 ? SupplierFreightCalculator.roundMoney(amount) : 0.0;
+    _checkoutSupplierFreightAmount = cleanAmount;
+    _checkoutSupplierFreightPassToCustomer = passToCustomer;
+
+    if (cleanAmount > 0.009 && _cart.isNotEmpty) {
+      final inputs = <SupplierGlobalFreightItemInput>[];
+      for (int i = 0; i < _cart.length; i++) {
+        final item = _cart[i];
+        _preGlobalFreightSnapshots[item] = _CartItemPreGlobalFreightSnapshot(
+          manualCostPrice: item.manualCostPrice,
+          manualUnitPrice: item.manualUnitPrice,
+          manualSubtotal: item.manualSubtotal,
+          tempProductCost: item.product.costPrice,
+          tempProductSelling: item.product.sellingPrice,
+        );
+        inputs.add(
+          SupplierGlobalFreightItemInput(
+            index: i,
+            quantity: item.quantity,
+            baseUnitCost: item.effectiveCostPrice,
+            baseLineSubtotal: item.subtotal,
+            isService: item.product.isService,
+          ),
+        );
+      }
+
+      final allocations = SupplierFreightCalculator.prorateGlobalFreight(
+        items: inputs,
+        totalFreightAmount: cleanAmount,
+        passToCustomer: passToCustomer,
+      );
+
+      for (final alloc in allocations) {
+        final item = _cart[alloc.index];
+        final unitGlobalFreight = item.quantity > 0
+            ? SupplierFreightCalculator.roundMoney(
+                alloc.allocatedTotalFreight / item.quantity)
+            : 0.0;
+        item.globalSupplierFreightPerUnit =
+            unitGlobalFreight > 0.004 ? unitGlobalFreight : null;
+        final isTempOrNew =
+            item.isTemporary || item.saveToCatalog || item.product.id <= 0;
+        if (isTempOrNew) {
+          item.product = item.product.copyWith(
+            costPrice: alloc.newUnitCost,
+            sellingPrice:
+                passToCustomer ? alloc.newUnitPrice : item.product.sellingPrice,
+          );
+          if (passToCustomer) {
+            item.manualSubtotal = alloc.exactManualSubtotal;
+          }
+        } else {
+          item.manualCostPrice =
+              (alloc.newUnitCost - item.product.costPrice).abs() < 0.005
+                  ? null
+                  : alloc.newUnitCost;
+          if (passToCustomer) {
+            item.manualUnitPrice =
+                (alloc.newUnitPrice - item.defaultCalculatedUnitPrice).abs() <
+                        0.005
+                    ? null
+                    : alloc.newUnitPrice;
+            item.manualSubtotal = alloc.exactManualSubtotal;
+          }
+        }
+      }
+    }
+
+    if (notify) {
+      notifyListeners();
+    }
+  }
+
+  /// Ejecuta una mutación sobre `_cart` preservando y recalculando de forma limpia
+  /// el flete global de proveedor de `CheckoutDialog` si estaba activo.
+  void _runPreservingGlobalSupplierFreight(void Function() action) {
+    if (_isRunningGlobalFreightGuard) {
+      action();
+      return;
+    }
+    _isRunningGlobalFreightGuard = true;
+    try {
+      final activeGlobalFreight = _checkoutSupplierFreightAmount;
+      final activeGlobalPass = _checkoutSupplierFreightPassToCustomer;
+      if (_preGlobalFreightSnapshots.isNotEmpty) {
+        _restorePreGlobalFreightSnapshots();
+      }
+      action();
+      if (_cart.isEmpty) {
+        _checkoutSupplierFreightAmount = 0.0;
+        _checkoutSupplierFreightPassToCustomer = false;
+      } else if (activeGlobalFreight > 0.009) {
+        applyCheckoutSupplierFreight(
+          activeGlobalFreight,
+          passToCustomer: activeGlobalPass,
+          notify: false,
+        );
+      }
+    } finally {
+      _isRunningGlobalFreightGuard = false;
+    }
+  }
+
+  /// Recalcula el costo/precio de una línea con flete de proveedor individual (`Ctrl+E`)
+  /// cuando cambia su cantidad (`+`/`-` o re-escaneo) o cambia la Lista de Precios activa.
+  void _recomputeItemSupplierFreight(CartItem item, {bool tierChanged = false}) {
+    final rawVal = item.supplierFreightInputValue ?? 0.0;
+    if (!item.hasSupplierFreight || rawVal <= 0.004) return;
+    final isTemp =
+        item.isTemporary || item.saveToCatalog || item.product.id <= 0;
+    if (isTemp) return;
+
+    final mode = item.supplierFreightInputMode ?? SupplierFreightInputMode.perUnit;
+    final impact =
+        item.supplierFreightPriceImpact ?? SupplierFreightPriceImpact.absorb;
+    final anchorPrice = tierChanged
+        ? item.defaultCalculatedUnitPrice
+        : ((impact == SupplierFreightPriceImpact.absorb &&
+                item.manualUnitPrice != null)
+            ? item.manualUnitPrice!
+            : item.defaultCalculatedUnitPrice);
+
+    final calc = SupplierFreightCalculator.calculateLineFreight(
+      baseUnitCost: item.product.costPrice,
+      anchorSellingPrice: anchorPrice,
+      quantity: item.quantity,
+      inputMode: mode,
+      rawInputValue: rawVal,
+      priceImpact: impact,
+    );
+
+    item.supplierFreightPerUnit = calc.unitFreight;
+    item.manualCostPrice =
+        (calc.effectiveUnitCost - item.product.costPrice).abs() < 0.005
+            ? null
+            : calc.effectiveUnitCost;
+    if (impact == SupplierFreightPriceImpact.absorb) {
+      if (tierChanged) {
+        item.manualUnitPrice = null;
+      }
+      item.manualSubtotal = null;
+    } else {
+      item.manualUnitPrice =
+          (calc.effectiveUnitPrice - item.defaultCalculatedUnitPrice).abs() <
+                  0.005
+              ? null
+              : calc.effectiveUnitPrice;
+      item.manualSubtotal = calc.exactManualSubtotal;
+    }
+  }
 
   void saveCheckoutDraft(CheckoutDraftState draft) {
     _checkoutDraft = draft;
@@ -238,10 +508,12 @@ class PosProvider with ChangeNotifier {
 
   void setIgnoreProductFixedPrices(bool value) {
     if (_ignoreProductFixedPrices == value) return;
-    _ignoreProductFixedPrices = value;
-    for (final item in _cart) {
-      item.ignoreFixedPrices = value;
-    }
+    _runPreservingGlobalSupplierFreight(() {
+      _ignoreProductFixedPrices = value;
+      for (final item in _cart) {
+        item.ignoreFixedPrices = value;
+      }
+    });
     notifyListeners();
   }
 
@@ -255,10 +527,12 @@ class PosProvider with ChangeNotifier {
 
   void setDiscountTierOnOffersMode(DiscountTierOnOffersMode mode) {
     if (_discountTierOnOffersMode == mode) return;
-    _discountTierOnOffersMode = mode;
-    for (final item in _cart) {
-      item.discountTierOnOffersMode = mode;
-    }
+    _runPreservingGlobalSupplierFreight(() {
+      _discountTierOnOffersMode = mode;
+      for (final item in _cart) {
+        item.discountTierOnOffersMode = mode;
+      }
+    });
     notifyListeners();
   }
   double get currentCustomFactor => _currentCustomFactor;
@@ -269,10 +543,12 @@ class PosProvider with ChangeNotifier {
 
   void setCardSurchargeOnOffersMode(CardSurchargeOnOffersMode mode) {
     if (_cardSurchargeOnOffersMode == mode) return;
-    _cardSurchargeOnOffersMode = mode;
-    for (final item in _cart) {
-      item.cardSurchargeOnOffersMode = mode;
-    }
+    _runPreservingGlobalSupplierFreight(() {
+      _cardSurchargeOnOffersMode = mode;
+      for (final item in _cart) {
+        item.cardSurchargeOnOffersMode = mode;
+      }
+    });
     notifyListeners();
   }
 
@@ -293,25 +569,30 @@ class PosProvider with ChangeNotifier {
     }
     _activeTier = tier;
 
-    // Propagar a todos los ítems del carrito
-    for (var item in _cart) {
-      item.activeTier = _activeTier;
-      item.wholesaleFactor = _currentWholesaleFactor;
-      item.cardFactor = _currentCardFactor;
-      item.customFactor = _currentCustomFactor;
-      item.customTierLabel = _customTierLabel;
-      item.cardSurchargeOnOffersMode = _cardSurchargeOnOffersMode;
-      item.discountTierOnOffersMode = _discountTierOnOffersMode;
-      item.ignoreFixedPrices = _ignoreProductFixedPrices;
-      // Limpiar precios pactados/congelados al cambiar de lista para recalcular con la nueva lista
-      item.agreedUnitPrice = null;
-      if (item.promotionalLabel == null && item.promotionalPeriodType == null) {
-        item.promotionalPrice = null;
+    _runPreservingGlobalSupplierFreight(() {
+      // Propagar a todos los ítems del carrito
+      for (var item in _cart) {
+        item.activeTier = _activeTier;
+        item.wholesaleFactor = _currentWholesaleFactor;
+        item.cardFactor = _currentCardFactor;
+        item.customFactor = _currentCustomFactor;
+        item.customTierLabel = _customTierLabel;
+        item.cardSurchargeOnOffersMode = _cardSurchargeOnOffersMode;
+        item.discountTierOnOffersMode = _discountTierOnOffersMode;
+        item.ignoreFixedPrices = _ignoreProductFixedPrices;
+        // Limpiar precios pactados/congelados al cambiar de lista para recalcular con la nueva lista
+        item.agreedUnitPrice = null;
+        if (item.promotionalLabel == null && item.promotionalPeriodType == null) {
+          item.promotionalPrice = null;
+        }
+        if (item.hasSupplierFreight) {
+          _recomputeItemSupplierFreight(item, tierChanged: true);
+        }
       }
-    }
-    if (_cachedActiveOffers.isNotEmpty) {
-      syncActiveOffers(_cachedActiveOffers);
-    }
+      if (_cachedActiveOffers.isNotEmpty) {
+        syncActiveOffers(_cachedActiveOffers);
+      }
+    });
     notifyListeners();
   }
 
@@ -1089,65 +1370,8 @@ class PosProvider with ChangeNotifier {
       }
     }
 
-    if (product.isSoldByWeight) {
-      _cart.add(CartItem(
-        product: product,
-        quantity: quantity,
-        activeTier: _activeTier,
-        wholesaleFactor: _currentWholesaleFactor,
-        cardFactor: _currentCardFactor,
-        customFactor: _currentCustomFactor,
-        customTierLabel: _customTierLabel,
-        promotionalPrice: resolvedPromoPrice,
-        promotionalLabel: resolvedPromoLabel,
-        promotionalPeriodType: resolvedPromoPeriodType,
-        cardSurchargeOnOffersMode: _cardSurchargeOnOffersMode,
-        discountTierOnOffersMode: _discountTierOnOffersMode,
-        ignoreFixedPrices: _ignoreProductFixedPrices,
-        batchId: batchId,
-        batchCode: batchCode,
-        batchExpirationDate: batchExpirationDate,
-      ));
-    } else {
-      final index = _cart.indexWhere(
-        (item) =>
-            product.id > 0 &&
-            item.product.id == product.id &&
-            item.batchId == batchId &&
-            !item.product.isSoldByWeight &&
-            !item.isTemporary &&
-            !item.saveToCatalog &&
-            !item.isRenamed &&
-            (item.customDetails == null || item.customDetails!.trim().isEmpty),
-      );
-      if (index >= 0) {
-        final existing = _cart[index];
-        // No pisar el producto con una instancia cacheada vieja si el ítem ya fue actualizado
-        // o si tiene un precio/costo manual aplicado en esta venta
-        if (!existing.hasManualPriceOverride &&
-            existing.product.sellingPrice == product.sellingPrice &&
-            existing.product.costPrice == product.costPrice) {
-          existing.product = product; // Actualizar con el stock más reciente
-        } else {
-          existing.product = existing.product.copyWith(stock: product.stock);
-        }
-        existing.quantity += quantity;
-        existing.manualSubtotal = null;
-        existing.cardSurchargeOnOffersMode = _cardSurchargeOnOffersMode;
-        existing.discountTierOnOffersMode = _discountTierOnOffersMode;
-        existing.ignoreFixedPrices = _ignoreProductFixedPrices;
-        if (resolvedPromoPrice != null) {
-          _cart[index].agreedUnitPrice = null;
-          _cart[index].promotionalPrice = resolvedPromoPrice;
-          _cart[index].promotionalLabel = resolvedPromoLabel;
-          _cart[index].promotionalPeriodType = resolvedPromoPeriodType;
-        } else {
-          // Si resolvedPromoPrice es null, limpiar la oferta obsoleta del ítem existente
-          _cart[index].promotionalPrice = null;
-          _cart[index].promotionalLabel = null;
-          _cart[index].promotionalPeriodType = null;
-        }
-      } else {
+    _runPreservingGlobalSupplierFreight(() {
+      if (product.isSoldByWeight) {
         _cart.add(CartItem(
           product: product,
           quantity: quantity,
@@ -1166,8 +1390,70 @@ class PosProvider with ChangeNotifier {
           batchCode: batchCode,
           batchExpirationDate: batchExpirationDate,
         ));
+      } else {
+        final index = _cart.indexWhere(
+          (item) =>
+              product.id > 0 &&
+              item.product.id == product.id &&
+              item.batchId == batchId &&
+              !item.product.isSoldByWeight &&
+              !item.isTemporary &&
+              !item.saveToCatalog &&
+              !item.isRenamed &&
+              (item.customDetails == null || item.customDetails!.trim().isEmpty),
+        );
+        if (index >= 0) {
+          final existing = _cart[index];
+          // No pisar el producto con una instancia cacheada vieja si el ítem ya fue actualizado
+          // o si tiene un precio/costo manual aplicado en esta venta
+          if (!existing.hasManualPriceOverride &&
+              existing.product.sellingPrice == product.sellingPrice &&
+              existing.product.costPrice == product.costPrice) {
+            existing.product = product; // Actualizar con el stock más reciente
+          } else {
+            existing.product = existing.product.copyWith(stock: product.stock);
+          }
+          existing.quantity += quantity;
+          existing.manualSubtotal = null;
+          existing.cardSurchargeOnOffersMode = _cardSurchargeOnOffersMode;
+          existing.discountTierOnOffersMode = _discountTierOnOffersMode;
+          existing.ignoreFixedPrices = _ignoreProductFixedPrices;
+          if (resolvedPromoPrice != null) {
+            _cart[index].agreedUnitPrice = null;
+            _cart[index].promotionalPrice = resolvedPromoPrice;
+            _cart[index].promotionalLabel = resolvedPromoLabel;
+            _cart[index].promotionalPeriodType = resolvedPromoPeriodType;
+          } else {
+            // Si resolvedPromoPrice es null, limpiar la oferta obsoleta del ítem existente
+            _cart[index].promotionalPrice = null;
+            _cart[index].promotionalLabel = null;
+            _cart[index].promotionalPeriodType = null;
+          }
+          if (existing.hasSupplierFreight) {
+            _recomputeItemSupplierFreight(existing);
+          }
+        } else {
+          _cart.add(CartItem(
+            product: product,
+            quantity: quantity,
+            activeTier: _activeTier,
+            wholesaleFactor: _currentWholesaleFactor,
+            cardFactor: _currentCardFactor,
+            customFactor: _currentCustomFactor,
+            customTierLabel: _customTierLabel,
+            promotionalPrice: resolvedPromoPrice,
+            promotionalLabel: resolvedPromoLabel,
+            promotionalPeriodType: resolvedPromoPeriodType,
+            cardSurchargeOnOffersMode: _cardSurchargeOnOffersMode,
+            discountTierOnOffersMode: _discountTierOnOffersMode,
+            ignoreFixedPrices: _ignoreProductFixedPrices,
+            batchId: batchId,
+            batchCode: batchCode,
+            batchExpirationDate: batchExpirationDate,
+          ));
+        }
       }
-    }
+    });
     notifyListeners();
   }
 
@@ -1187,131 +1473,156 @@ class PosProvider with ChangeNotifier {
   }) {
     if (!product.active || quantity <= 0) return;
 
-    double? resolvedPromoPrice = promotionalPrice;
-    String? resolvedPromoLabel = promotionalLabel;
-    String? resolvedPromoPeriodType = promotionalPeriodType;
+    _runPreservingGlobalSupplierFreight(() {
+      double? resolvedPromoPrice = promotionalPrice;
+      String? resolvedPromoLabel = promotionalLabel;
+      String? resolvedPromoPeriodType = promotionalPeriodType;
 
-    if (resolvedPromoPrice == null && _cachedActiveOffers.isNotEmpty) {
-      final bestOffer = _findBestCachedOfferForProduct(product);
-      if (bestOffer != null) {
-        resolvedPromoPrice = bestOffer.calculateDiscountedPrice(
-          product.sellingPrice,
-          productId: product.id,
-        ) as double;
-        resolvedPromoLabel = bestOffer.name as String?;
-        resolvedPromoPeriodType = bestOffer.periodType as String?;
-      }
-    }
-
-    final effectiveTier = overrideTier ?? _activeTier;
-    final effectiveCustomFactor = effectiveTier == PriceTier.custom
-        ? (overrideCustomFactor ?? _currentCustomFactor)
-        : 1.0;
-    final effectiveCustomLabel = effectiveTier == PriceTier.custom
-        ? (overrideCustomLabel ?? _customTierLabel)
-        : null;
-
-    if (replacingItem != null) {
-      final idx = _cart.indexOf(replacingItem);
-      if (idx >= 0) {
-        final bool productChanged = _cart[idx].product.id != product.id;
-        final bool tierChanged =
-            overrideTier != null && overrideTier != _cart[idx].activeTier;
-        _cart[idx].product = product;
-        _cart[idx].quantity = quantity;
-        _cart[idx].customDetails = customDetails.trim();
-        _cart[idx].manualSubtotal = null;
-        _cart[idx].promotionalPrice = resolvedPromoPrice;
-        _cart[idx].promotionalLabel = resolvedPromoLabel;
-        _cart[idx].promotionalPeriodType = resolvedPromoPeriodType;
-        _cart[idx].cardSurchargeOnOffersMode = _cardSurchargeOnOffersMode;
-        _cart[idx].discountTierOnOffersMode = _discountTierOnOffersMode;
-        _cart[idx].ignoreFixedPrices = _ignoreProductFixedPrices;
-        if (overrideTier != null) {
-          _cart[idx].activeTier = effectiveTier;
-          _cart[idx].wholesaleFactor = _currentWholesaleFactor;
-          _cart[idx].cardFactor = _currentCardFactor;
-          _cart[idx].customFactor = effectiveCustomFactor;
-          _cart[idx].customTierLabel = effectiveCustomLabel;
+      if (resolvedPromoPrice == null && _cachedActiveOffers.isNotEmpty) {
+        final bestOffer = _findBestCachedOfferForProduct(product);
+        if (bestOffer != null) {
+          resolvedPromoPrice = bestOffer.calculateDiscountedPrice(
+            product.sellingPrice,
+            productId: product.id,
+          ) as double;
+          resolvedPromoLabel = bestOffer.name as String?;
+          resolvedPromoPeriodType = bestOffer.periodType as String?;
         }
-        if (productChanged) {
-          _cart[idx].manualUnitPrice = null;
-          _cart[idx].manualCostPrice = null;
-          _cart[idx].agreedUnitPrice = null;
-          _cart[idx].customDescription = null;
-          _cart[idx].batchId = null;
-          _cart[idx].batchCode = null;
-          _cart[idx].batchExpirationDate = null;
-          _cart[idx].isTemporary = false;
-          _cart[idx].saveToCatalog = false;
-          _cart[idx].hasManualIvaOverride = false;
-        } else if (tierChanged) {
-          _cart[idx].agreedUnitPrice = null;
-        }
-        notifyListeners();
-        return;
       }
-    }
 
-    _cart.add(
-      CartItem(
-        product: product,
-        quantity: quantity,
-        activeTier: effectiveTier,
-        wholesaleFactor: _currentWholesaleFactor,
-        cardFactor: _currentCardFactor,
-        customFactor: effectiveCustomFactor,
-        customTierLabel: effectiveCustomLabel,
-        promotionalPrice: resolvedPromoPrice,
-        promotionalLabel: resolvedPromoLabel,
-        promotionalPeriodType: resolvedPromoPeriodType,
-        cardSurchargeOnOffersMode: _cardSurchargeOnOffersMode,
-        discountTierOnOffersMode: _discountTierOnOffersMode,
-        ignoreFixedPrices: _ignoreProductFixedPrices,
-        customDetails: customDetails.trim(),
-      ),
-    );
+      final effectiveTier = overrideTier ?? _activeTier;
+      final effectiveCustomFactor = effectiveTier == PriceTier.custom
+          ? (overrideCustomFactor ?? _currentCustomFactor)
+          : 1.0;
+      final effectiveCustomLabel = effectiveTier == PriceTier.custom
+          ? (overrideCustomLabel ?? _customTierLabel)
+          : null;
+
+      if (replacingItem != null) {
+        final idx = _cart.indexOf(replacingItem);
+        if (idx >= 0) {
+          final bool productChanged = _cart[idx].product.id != product.id;
+          final bool tierChanged =
+              overrideTier != null && overrideTier != _cart[idx].activeTier;
+          _cart[idx].product = product;
+          _cart[idx].quantity = quantity;
+          _cart[idx].customDetails = customDetails.trim();
+          _cart[idx].manualSubtotal = null;
+          _cart[idx].promotionalPrice = resolvedPromoPrice;
+          _cart[idx].promotionalLabel = resolvedPromoLabel;
+          _cart[idx].promotionalPeriodType = resolvedPromoPeriodType;
+          _cart[idx].cardSurchargeOnOffersMode = _cardSurchargeOnOffersMode;
+          _cart[idx].discountTierOnOffersMode = _discountTierOnOffersMode;
+          _cart[idx].ignoreFixedPrices = _ignoreProductFixedPrices;
+          if (overrideTier != null) {
+            _cart[idx].activeTier = effectiveTier;
+            _cart[idx].wholesaleFactor = _currentWholesaleFactor;
+            _cart[idx].cardFactor = _currentCardFactor;
+            _cart[idx].customFactor = effectiveCustomFactor;
+            _cart[idx].customTierLabel = effectiveCustomLabel;
+          }
+          if (productChanged) {
+            _cart[idx].manualUnitPrice = null;
+            _cart[idx].manualCostPrice = null;
+            _cart[idx].agreedUnitPrice = null;
+            _cart[idx].customDescription = null;
+            _cart[idx].batchId = null;
+            _cart[idx].batchCode = null;
+            _cart[idx].batchExpirationDate = null;
+            _cart[idx].isTemporary = false;
+            _cart[idx].saveToCatalog = false;
+            _cart[idx].hasManualIvaOverride = false;
+            _cart[idx].supplierFreightPerUnit = null;
+            _cart[idx].supplierFreightInputMode = null;
+            _cart[idx].supplierFreightInputValue = null;
+            _cart[idx].supplierFreightPriceImpact = null;
+          } else {
+            if (tierChanged) {
+              _cart[idx].agreedUnitPrice = null;
+            }
+            if (_cart[idx].hasSupplierFreight) {
+              _recomputeItemSupplierFreight(
+                _cart[idx],
+                tierChanged: tierChanged,
+              );
+            }
+          }
+          return;
+        }
+      }
+
+      _cart.add(
+        CartItem(
+          product: product,
+          quantity: quantity,
+          activeTier: effectiveTier,
+          wholesaleFactor: _currentWholesaleFactor,
+          cardFactor: _currentCardFactor,
+          customFactor: effectiveCustomFactor,
+          customTierLabel: effectiveCustomLabel,
+          promotionalPrice: resolvedPromoPrice,
+          promotionalLabel: resolvedPromoLabel,
+          promotionalPeriodType: resolvedPromoPeriodType,
+          cardSurchargeOnOffersMode: _cardSurchargeOnOffersMode,
+          discountTierOnOffersMode: _discountTierOnOffersMode,
+          ignoreFixedPrices: _ignoreProductFixedPrices,
+          customDetails: customDetails.trim(),
+        ),
+      );
+    });
     notifyListeners();
   }
 
   /// Agrega un Producto o Combo Rápido (temporal o con alta on-the-fly al catálogo) directamente al carrito
   void addQuickOrTemporaryItem(CartItem item) {
-    item.cardSurchargeOnOffersMode = _cardSurchargeOnOffersMode;
-    item.discountTierOnOffersMode = _discountTierOnOffersMode;
-    _cart.add(item);
+    _runPreservingGlobalSupplierFreight(() {
+      item.cardSurchargeOnOffersMode = _cardSurchargeOnOffersMode;
+      item.discountTierOnOffersMode = _discountTierOnOffersMode;
+      _cart.add(item);
+    });
     notifyListeners();
   }
 
   /// Sincroniza en el carrito un producto que acaba de ser editado en el Catálogo
   void syncUpdatedCatalogProduct(Product updatedCatalogProduct) {
     bool changed = false;
-    for (final cartIt in _cart) {
-      if (cartIt.product.id == updatedCatalogProduct.id) {
-        final priceChangedInDb =
-            (cartIt.product.sellingPrice - updatedCatalogProduct.sellingPrice).abs() > 0.005;
-        final costChangedInDb =
-            (cartIt.product.costPrice - updatedCatalogProduct.costPrice).abs() > 0.005;
-        cartIt.product = updatedCatalogProduct;
-        cartIt.hasManualIvaOverride = false;
-        if (priceChangedInDb) {
-          cartIt.manualUnitPrice = null;
-          cartIt.manualSubtotal = null;
-          cartIt.agreedUnitPrice = null;
-          if (cartIt.promotionalLabel == null &&
-              cartIt.promotionalPeriodType == null) {
-            cartIt.promotionalPrice = null;
+    _runPreservingGlobalSupplierFreight(() {
+      for (final cartIt in _cart) {
+        if (cartIt.product.id == updatedCatalogProduct.id) {
+          final priceChangedInDb =
+              (cartIt.product.sellingPrice - updatedCatalogProduct.sellingPrice)
+                      .abs() >
+                  0.005;
+          final costChangedInDb =
+              (cartIt.product.costPrice - updatedCatalogProduct.costPrice)
+                      .abs() >
+                  0.005;
+          cartIt.product = updatedCatalogProduct;
+          cartIt.hasManualIvaOverride = false;
+          if (priceChangedInDb) {
+            cartIt.manualUnitPrice = null;
+            cartIt.manualSubtotal = null;
+            cartIt.agreedUnitPrice = null;
+            if (cartIt.promotionalLabel == null &&
+                cartIt.promotionalPeriodType == null) {
+              cartIt.promotionalPrice = null;
+            }
           }
+          if (costChangedInDb) {
+            cartIt.manualCostPrice = null;
+            cartIt.supplierFreightPerUnit = null;
+            cartIt.supplierFreightInputMode = null;
+            cartIt.supplierFreightInputValue = null;
+            cartIt.supplierFreightPriceImpact = null;
+          }
+          changed = true;
         }
-        if (costChangedInDb) {
-          cartIt.manualCostPrice = null;
-        }
-        changed = true;
       }
-    }
-    if (changed) {
-      if (_cachedActiveOffers.isNotEmpty) {
+      if (changed && _cachedActiveOffers.isNotEmpty) {
         syncActiveOffers(_cachedActiveOffers);
       }
+    });
+    if (changed) {
       notifyListeners();
     }
   }
@@ -1331,7 +1642,18 @@ class PosProvider with ChangeNotifier {
     double? newQuantity,
     double? newIvaRate,
     Product? updatedCatalogProduct,
+    double? supplierFreightPerUnit,
+    SupplierFreightInputMode? supplierFreightInputMode,
+    double? supplierFreightInputValue,
+    SupplierFreightPriceImpact? supplierFreightPriceImpact,
+    bool clearSupplierFreight = false,
   }) {
+    final activeGlobalFreight = _checkoutSupplierFreightAmount;
+    final activeGlobalPass = _checkoutSupplierFreightPassToCustomer;
+    if (_preGlobalFreightSnapshots.isNotEmpty) {
+      _restorePreGlobalFreightSnapshots();
+    }
+
     if (updatedCatalogProduct != null) {
       for (final cartIt in _cart) {
         if (cartIt.product.id == updatedCatalogProduct.id) {
@@ -1352,6 +1674,10 @@ class PosProvider with ChangeNotifier {
           }
           if (costChangedInDb) {
             cartIt.manualCostPrice = null;
+            cartIt.supplierFreightPerUnit = null;
+            cartIt.supplierFreightInputMode = null;
+            cartIt.supplierFreightInputValue = null;
+            cartIt.supplierFreightPriceImpact = null;
           }
         }
       }
@@ -1401,7 +1727,8 @@ class PosProvider with ChangeNotifier {
       if (clearManualCostPrice) {
         item.manualCostPrice = null;
       } else if (newCostPrice != null && newCostPrice >= 0) {
-        if ((newCostPrice - item.product.costPrice).abs() < 0.005) {
+        if (!item.product.trackBatches &&
+            (newCostPrice - item.product.costPrice).abs() < 0.005) {
           item.manualCostPrice = null;
         } else {
           item.manualCostPrice = newCostPrice;
@@ -1421,6 +1748,26 @@ class PosProvider with ChangeNotifier {
     } else if (newQuantity != null || newUnitPrice != null || clearManualUnitPrice) {
       item.manualSubtotal = null;
     }
+
+    if (clearSupplierFreight || clearManualCostPrice) {
+      item.supplierFreightPerUnit = null;
+      item.supplierFreightInputMode = null;
+      item.supplierFreightInputValue = null;
+      item.supplierFreightPriceImpact = null;
+    } else if (supplierFreightPerUnit != null && supplierFreightPerUnit > 0.004) {
+      item.supplierFreightPerUnit = supplierFreightPerUnit;
+      item.supplierFreightInputMode = supplierFreightInputMode;
+      item.supplierFreightInputValue = supplierFreightInputValue;
+      item.supplierFreightPriceImpact = supplierFreightPriceImpact;
+    }
+
+    if (activeGlobalFreight > 0.009) {
+      applyCheckoutSupplierFreight(
+        activeGlobalFreight,
+        passToCustomer: activeGlobalPass,
+        notify: false,
+      );
+    }
     notifyListeners();
   }
 
@@ -1428,70 +1775,75 @@ class PosProvider with ChangeNotifier {
   void syncActiveOffers(List<dynamic> activeOffers) {
     _cachedActiveOffers = List<dynamic>.from(activeOffers);
     bool hasChanges = false;
-    for (final item in _cart) {
-      // Buscar todas las ofertas aplicables a este producto (vigentes hoy)
-      final applicableOffers = <dynamic>[];
-      for (final offer in activeOffers) {
-        try {
-          if ((offer as dynamic).isCurrentlyActive == false) continue;
-        } catch (_) {}
-        final products = offer.products as List? ?? [];
-        if (products.any((p) => _extractOfferProductId(p) == item.product.id)) {
-          applicableOffers.add(offer);
+    _runPreservingGlobalSupplierFreight(() {
+      for (final item in _cart) {
+        // Buscar todas las ofertas aplicables a este producto (vigentes hoy)
+        final applicableOffers = <dynamic>[];
+        for (final offer in activeOffers) {
+          try {
+            if ((offer as dynamic).isCurrentlyActive == false) continue;
+          } catch (_) {}
+          final products = offer.products as List? ?? [];
+          if (products.any((p) => _extractOfferProductId(p) == item.product.id)) {
+            applicableOffers.add(offer);
+          }
         }
-      }
 
-      // Seleccionar la oferta que otorgue el menor precio (mayor descuento)
-      dynamic bestOffer;
-      double? bestPrice;
-      for (final offer in applicableOffers) {
-        final discounted = offer.calculateDiscountedPrice(item.product.sellingPrice, productId: item.product.id) as double;
-        if (discounted > 0 && (bestPrice == null || discounted < bestPrice)) {
-          bestPrice = discounted;
-          bestOffer = offer;
+        // Seleccionar la oferta que otorgue el menor precio (mayor descuento)
+        dynamic bestOffer;
+        double? bestPrice;
+        for (final offer in applicableOffers) {
+          final discounted = offer.calculateDiscountedPrice(
+              item.product.sellingPrice,
+              productId: item.product.id) as double;
+          if (discounted > 0 && (bestPrice == null || discounted < bestPrice)) {
+            bestPrice = discounted;
+            bestOffer = offer;
+          }
         }
-      }
 
-      if (bestOffer != null) {
-        final discounted = bestOffer.calculateDiscountedPrice(item.product.sellingPrice, productId: item.product.id) as double;
-        final periodType = bestOffer.periodType as String?;
-        // Salvaguarda: si el ítem proviene de un Presupuesto o Venta en Espera con precio pactado
-        // y ese precio pactado ya es menor o igual a la oferta actual,
-        // respetarlo para no encarecer el acuerdo pactado con el cliente.
-        final double? frozenAgreementPrice =
-            (item.agreedUnitPrice != null && item.agreedUnitPrice! > 0)
-                ? item.agreedUnitPrice
-                : ((item.promotionalPrice != null &&
-                        item.promotionalPrice! > 0 &&
-                        item.promotionalLabel == null &&
-                        item.promotionalPeriodType == null)
-                    ? item.promotionalPrice
-                    : null);
-        if (frozenAgreementPrice != null && frozenAgreementPrice <= discounted) {
-          continue;
-        }
-        if (item.agreedUnitPrice != null && discounted < item.agreedUnitPrice!) {
-          item.agreedUnitPrice = null;
+        if (bestOffer != null) {
+          final discounted = bestOffer.calculateDiscountedPrice(
+              item.product.sellingPrice,
+              productId: item.product.id) as double;
+          final periodType = bestOffer.periodType as String?;
+          final double? frozenAgreementPrice =
+              (item.agreedUnitPrice != null && item.agreedUnitPrice! > 0)
+                  ? item.agreedUnitPrice
+                  : ((item.promotionalPrice != null &&
+                          item.promotionalPrice! > 0 &&
+                          item.promotionalLabel == null &&
+                          item.promotionalPeriodType == null)
+                      ? item.promotionalPrice
+                      : null);
+          if (frozenAgreementPrice != null &&
+              frozenAgreementPrice <= discounted) {
+            continue;
+          }
+          if (item.agreedUnitPrice != null &&
+              discounted < item.agreedUnitPrice!) {
+            item.agreedUnitPrice = null;
+            hasChanges = true;
+          }
+          if (item.promotionalPrice != discounted ||
+              item.promotionalLabel != bestOffer.name ||
+              item.promotionalPeriodType != periodType) {
+            item.promotionalPrice = discounted;
+            item.promotionalLabel = bestOffer.name;
+            item.promotionalPeriodType = periodType;
+            hasChanges = true;
+          }
+        } else if (item.promotionalPrice != null &&
+            item.promotionalLabel != null &&
+            item.promotionalPeriodType != null) {
+          item.promotionalPrice = null;
+          item.promotionalLabel = null;
+          item.promotionalPeriodType = null;
           hasChanges = true;
         }
-        if (item.promotionalPrice != discounted ||
-            item.promotionalLabel != bestOffer.name ||
-            item.promotionalPeriodType != periodType) {
-          item.promotionalPrice = discounted;
-          item.promotionalLabel = bestOffer.name;
-          item.promotionalPeriodType = periodType;
-          hasChanges = true;
-        }
-      } else if (item.promotionalPrice != null && item.promotionalLabel != null && item.promotionalPeriodType != null) {
-        // Solo limpiar promotionalPrice si es una oferta real (con label y periodType)
-        // No limpiar si es un precio de lista mayorista/custom o acuerdo congelado (que no tiene label/periodType)
-        item.promotionalPrice = null;
-        item.promotionalLabel = null;
-        item.promotionalPeriodType = null;
-        hasChanges = true;
       }
-    }
-    if (hasChanges) {
+    });
+    if (hasChanges && !_isRunningGlobalFreightGuard) {
       notifyListeners();
     }
   }
@@ -1531,8 +1883,14 @@ class PosProvider with ChangeNotifier {
   void updateQuantity(CartItem cartItem, double newQuantity) {
     final index = _cart.indexOf(cartItem);
     if (index >= 0 && newQuantity > 0) {
-      _cart[index].quantity = newQuantity;
-      _cart[index].manualSubtotal = null;
+      _runPreservingGlobalSupplierFreight(() {
+        final target = _cart[index];
+        target.quantity = newQuantity;
+        target.manualSubtotal = null;
+        if (target.hasSupplierFreight) {
+          _recomputeItemSupplierFreight(target);
+        }
+      });
       notifyListeners();
     }
   }
@@ -1543,6 +1901,36 @@ class PosProvider with ChangeNotifier {
   /// Garantiza que `cartSubtotal == targetMerchandiseTotal` al centavo y cumple la
   /// tolerancia exacta de `SaleService` y `AfipWsfeService`.
   void applyAgreedTotalRounding(double targetMerchandiseTotal) {
+    if (_cart.isEmpty) return;
+    if ((targetMerchandiseTotal * 100).round() <= 0) return;
+
+    final activeGlobalFreight = _checkoutSupplierFreightAmount;
+    final activeGlobalPass = _checkoutSupplierFreightPassToCustomer;
+
+    if (activeGlobalFreight > 0.009) {
+      _restorePreGlobalFreightSnapshots();
+      final effectiveBaseTarget = (activeGlobalPass &&
+              targetMerchandiseTotal > activeGlobalFreight + 0.01)
+          ? SupplierFreightCalculator.roundMoney(
+              targetMerchandiseTotal - activeGlobalFreight)
+          : targetMerchandiseTotal;
+      final effectivePassAfter =
+          activeGlobalPass && targetMerchandiseTotal > activeGlobalFreight + 0.01;
+      _applyAgreedTotalRoundingCore(effectiveBaseTarget);
+      applyCheckoutSupplierFreight(
+        activeGlobalFreight,
+        passToCustomer: effectivePassAfter,
+        notify: false,
+      );
+      notifyListeners();
+      return;
+    }
+
+    _applyAgreedTotalRoundingCore(targetMerchandiseTotal);
+    notifyListeners();
+  }
+
+  void _applyAgreedTotalRoundingCore(double targetMerchandiseTotal) {
     if (_cart.isEmpty) return;
     final currentTotal = cartSubtotal;
     final targetCents = (targetMerchandiseTotal * 100).round();
@@ -1594,14 +1982,25 @@ class PosProvider with ChangeNotifier {
       item.manualUnitPrice = roundedUnit;
       item.manualSubtotal = newLineSub;
     }
-
-    notifyListeners();
   }
 
   void removeFromCart(CartItem cartItem) {
+    final activeGlobalFreight = _checkoutSupplierFreightAmount;
+    final activeGlobalPass = _checkoutSupplierFreightPassToCustomer;
+    if (_preGlobalFreightSnapshots.isNotEmpty) {
+      _restorePreGlobalFreightSnapshots();
+    }
     _cart.remove(cartItem);
     if (_cart.isEmpty) {
       _checkoutDraft = null;
+      _checkoutSupplierFreightAmount = 0.0;
+      _checkoutSupplierFreightPassToCustomer = false;
+    } else if (activeGlobalFreight > 0.009) {
+      applyCheckoutSupplierFreight(
+        activeGlobalFreight,
+        passToCustomer: activeGlobalPass,
+        notify: false,
+      );
     }
     notifyListeners();
   }
@@ -1615,6 +2014,9 @@ class PosProvider with ChangeNotifier {
   }
 
   void clearCart() {
+    _preGlobalFreightSnapshots.clear();
+    _checkoutSupplierFreightAmount = 0.0;
+    _checkoutSupplierFreightPassToCustomer = false;
     _cart.clear();
     _checkoutDraft = null;
     _selectedCustomer = null;

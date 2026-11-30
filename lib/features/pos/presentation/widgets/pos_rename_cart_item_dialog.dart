@@ -37,6 +37,17 @@ class PosRenameCartItemResult {
   final bool shelfStockChanged;
   final bool sellingPriceChanged;
   final bool costPriceChanged;
+  final bool updateCatalogCostOnly;
+  final double? supplierFreightPerUnit;
+  final SupplierFreightInputMode? supplierFreightInputMode;
+  final double? supplierFreightInputValue;
+  final SupplierFreightPriceImpact? supplierFreightPriceImpact;
+  final bool clearSupplierFreight;
+  final double? catalogBaseCostPrice;
+  final double? catalogFreightCost;
+  final String? catalogFreightMode;
+  final double? catalogFreightRawValue;
+  final bool clearCatalogFreightBreakdown;
 
   const PosRenameCartItemResult({
     this.customDescription,
@@ -59,6 +70,17 @@ class PosRenameCartItemResult {
     this.shelfStockChanged = false,
     this.sellingPriceChanged = false,
     this.costPriceChanged = false,
+    this.updateCatalogCostOnly = false,
+    this.supplierFreightPerUnit,
+    this.supplierFreightInputMode,
+    this.supplierFreightInputValue,
+    this.supplierFreightPriceImpact,
+    this.clearSupplierFreight = false,
+    this.catalogBaseCostPrice,
+    this.catalogFreightCost,
+    this.catalogFreightMode,
+    this.catalogFreightRawValue,
+    this.clearCatalogFreightBreakdown = false,
   });
 }
 
@@ -109,6 +131,7 @@ class _PosRenameCartItemDialogState extends State<PosRenameCartItemDialog> {
   late final TextEditingController _barcodeController;
   late final TextEditingController _shelfStockController;
   late final TextEditingController _customPartsController;
+  late final TextEditingController _freightValueController;
 
   final _descFocus = FocusNode();
   final _qtyFocus = FocusNode();
@@ -116,18 +139,27 @@ class _PosRenameCartItemDialogState extends State<PosRenameCartItemDialog> {
   final _subtotalFocus = FocusNode();
   final _barcodeFocus = FocusNode();
   final _customPartsFocus = FocusNode();
+  final _freightFocus = FocusNode();
 
   bool _isUpdatingCalc = false;
   bool _costExplicitlyEdited = false;
   bool _priceExplicitlyEdited = false;
   bool _restoredToCatalogPrices = false;
   bool _updateCatalogInDb = false;
+  bool _updateCatalogCostOnly = false;
   bool _updateCatalogName = false;
   bool _expandCatalogZone = false;
   bool _showBarcodeEditor = false;
   bool _barcodeCapturedByScanner = false;
   bool _showPortionsBar = false;
   bool _useMaterialFractionTerms = false;
+  bool _showSupplierFreightPanel = false;
+  bool _loadedFromCatalogBreakdown = false;
+  SupplierFreightInputMode _freightInputMode = SupplierFreightInputMode.perUnit;
+  SupplierFreightPriceImpact _freightPriceImpact =
+      SupplierFreightPriceImpact.absorb;
+  late double _baseCostBeforeFreight;
+  late double _anchorSellingPriceBeforeFreight;
   double? _manualSubtotalOverride;
   late double _ivaRate;
 
@@ -249,6 +281,64 @@ class _PosRenameCartItemDialogState extends State<PosRenameCartItemDialog> {
       _costExplicitlyEdited = true;
     }
 
+    final existingFreightPerUnit = widget.item.supplierFreightPerUnit ?? 0.0;
+    final existingFreightInput = widget.item.supplierFreightInputValue ?? 0.0;
+    _freightInputMode =
+        widget.item.supplierFreightInputMode ?? SupplierFreightInputMode.perUnit;
+    _freightPriceImpact = widget.item.supplierFreightPriceImpact ??
+        SupplierFreightPriceImpact.absorb;
+
+    final productHasBreakdown =
+        !_isTempOrUnregistered && widget.item.product.hasSupplierFreightBreakdown;
+
+    if (_isTempOrUnregistered) {
+      _baseCostBeforeFreight =
+          (initialCost - existingFreightPerUnit).clamp(0.0, double.infinity);
+    } else if (productHasBreakdown) {
+      _baseCostBeforeFreight = widget.item.product.baseCostPrice ??
+          (_catalogBaseCostPrice - (widget.item.product.supplierFreightCost ?? 0.0))
+              .clamp(0.0, double.infinity);
+    } else {
+      _baseCostBeforeFreight = _catalogBaseCostPrice;
+    }
+
+    if (existingFreightPerUnit > 0.004 &&
+        _freightPriceImpact == SupplierFreightPriceImpact.passThroughExact) {
+      _anchorSellingPriceBeforeFreight =
+          (initialSelling - existingFreightPerUnit).clamp(0.0, double.infinity);
+    } else if (existingFreightPerUnit > 0.004 &&
+        _freightPriceImpact == SupplierFreightPriceImpact.keepMargin &&
+        !_isTempOrUnregistered) {
+      _anchorSellingPriceBeforeFreight = refPrice;
+    } else {
+      _anchorSellingPriceBeforeFreight = initialSelling;
+    }
+
+    String initialFreightText = '';
+    if (existingFreightInput > 0.004) {
+      _showSupplierFreightPanel = existingFreightPerUnit > 0.004;
+      initialFreightText =
+          _freightInputMode == SupplierFreightInputMode.percentOfCost
+              ? existingFreightInput.toCleanMargin()
+              : existingFreightInput.toArsInput();
+    } else if (productHasBreakdown && widget.item.manualCostPrice == null) {
+      _loadedFromCatalogBreakdown = true;
+      _showSupplierFreightPanel = false;
+      final savedMode =
+          (widget.item.product.supplierFreightMode ?? '').trim().toLowerCase();
+      final savedRaw = widget.item.product.supplierFreightRawValue ?? 0.0;
+      if (savedMode == 'percent_of_cost' && savedRaw > 0.004) {
+        _freightInputMode = SupplierFreightInputMode.percentOfCost;
+        initialFreightText = savedRaw.toCleanMargin();
+      } else {
+        _freightInputMode = SupplierFreightInputMode.perUnit;
+        initialFreightText =
+            (widget.item.product.supplierFreightCost ?? 0.0).toArsInput();
+      }
+    }
+
+    _freightValueController = TextEditingController(text: initialFreightText);
+
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (mounted) {
         if (widget.focusQuantityInitially) {
@@ -282,12 +372,14 @@ class _PosRenameCartItemDialogState extends State<PosRenameCartItemDialog> {
     _barcodeController.dispose();
     _shelfStockController.dispose();
     _customPartsController.dispose();
+    _freightValueController.dispose();
     _descFocus.dispose();
     _qtyFocus.dispose();
     _priceFocus.dispose();
     _subtotalFocus.dispose();
     _barcodeFocus.dispose();
     _customPartsFocus.dispose();
+    _freightFocus.dispose();
     super.dispose();
   }
 
@@ -346,6 +438,13 @@ class _PosRenameCartItemDialogState extends State<PosRenameCartItemDialog> {
     _syncDiscountFieldFromUnitPrice(unitPrice, qty);
 
     _isUpdatingCalc = false;
+    if (_parsedFreightRawInput > 0.004) {
+      if (!_priceExplicitlyEdited && !_isTempOrUnregistered) {
+        _anchorSellingPriceBeforeFreight = _defaultCartPriceForQuantity(qty);
+      }
+      _reapplySupplierFreight();
+      return;
+    }
     setState(() {});
   }
 
@@ -470,6 +569,9 @@ class _PosRenameCartItemDialogState extends State<PosRenameCartItemDialog> {
     if (price > 0 && price < _catalogDefaultCartPrice - 0.005) {
       _updateCatalogInDb = false;
     }
+    if (price > 0 && _parsedFreightRawInput <= 0.004) {
+      _anchorSellingPriceBeforeFreight = price;
+    }
 
     _isUpdatingCalc = false;
     setState(() {});
@@ -590,6 +692,14 @@ class _PosRenameCartItemDialogState extends State<PosRenameCartItemDialog> {
     final price = _parseArs(_priceController.text);
     final qty = _currentQty;
 
+    final hadZeroBaseWithFreight =
+        _parsedFreightRawInput > 0.004 && _baseCostBeforeFreight <= 0.004 && cost > 0;
+    if (_parsedFreightRawInput <= 0.004) {
+      _baseCostBeforeFreight = cost;
+    } else if (hadZeroBaseWithFreight) {
+      _baseCostBeforeFreight = cost;
+    }
+
     if (cost > 0) {
       if (marginStr.isNotEmpty && margin > -100) {
         final calcSelling = cost * (1.0 + (margin / 100.0));
@@ -608,6 +718,10 @@ class _PosRenameCartItemDialogState extends State<PosRenameCartItemDialog> {
     }
 
     _isUpdatingCalc = false;
+    if (hadZeroBaseWithFreight) {
+      _reapplySupplierFreight();
+      return;
+    }
     setState(() {});
   }
 
@@ -649,6 +763,160 @@ class _PosRenameCartItemDialogState extends State<PosRenameCartItemDialog> {
     });
   }
 
+  double get _parsedFreightRawInput {
+    final text = _freightValueController.text.trim();
+    if (text.isEmpty) return 0.0;
+    if (_freightInputMode == SupplierFreightInputMode.percentOfCost) {
+      return _parseDouble(text);
+    }
+    return _parseArs(text);
+  }
+
+  SupplierLineFreightResult? get _activeFreightCalc {
+    final raw = _parsedFreightRawInput;
+    if (raw <= 0.004) return null;
+    final baseCost = _baseCostBeforeFreight;
+    final anchorPrice = _anchorSellingPriceBeforeFreight > 0
+        ? _anchorSellingPriceBeforeFreight
+        : _catalogDefaultCartPrice;
+    return SupplierFreightCalculator.calculateLineFreight(
+      baseUnitCost: baseCost,
+      anchorSellingPrice: anchorPrice,
+      quantity: _currentQty,
+      inputMode: _freightInputMode,
+      rawInputValue: raw,
+      priceImpact: _freightPriceImpact,
+    );
+  }
+
+  void _reapplySupplierFreight() {
+    if (_isUpdatingCalc) return;
+    _isUpdatingCalc = true;
+
+    final raw = _parsedFreightRawInput;
+    final qty = _currentQty;
+    final baseCost = _baseCostBeforeFreight;
+    final anchorPrice = _anchorSellingPriceBeforeFreight > 0
+        ? _anchorSellingPriceBeforeFreight
+        : _catalogDefaultCartPrice;
+
+    if (raw <= 0.004) {
+      _costController.text = baseCost > 0 ? baseCost.toArsInput() : '';
+      _costExplicitlyEdited = !_isTempOrUnregistered
+          ? (baseCost - _catalogBaseCostPrice).abs() >= 0.005
+          : baseCost > 0;
+      _priceController.text = anchorPrice > 0 ? anchorPrice.toArsInput() : '';
+      final restoredSub = ((anchorPrice * qty) * 100).roundToDouble() / 100.0;
+      _subtotalController.text =
+          restoredSub > 0 ? restoredSub.toArsInput() : '';
+      _manualSubtotalOverride = null;
+      _priceExplicitlyEdited = !_isTempOrUnregistered &&
+          (anchorPrice - _defaultCartPriceForQuantity(qty)).abs() >= 0.005;
+      if (baseCost > 0 && anchorPrice > 0) {
+        _marginController.text =
+            (((anchorPrice - baseCost) / baseCost) * 100.0).toCleanMargin();
+      } else {
+        _marginController.clear();
+      }
+      _syncDiscountFieldFromUnitPrice(anchorPrice, qty);
+    } else {
+      final calc = SupplierFreightCalculator.calculateLineFreight(
+        baseUnitCost: baseCost,
+        anchorSellingPrice: anchorPrice,
+        quantity: qty,
+        inputMode: _freightInputMode,
+        rawInputValue: raw,
+        priceImpact: _freightPriceImpact,
+      );
+
+      _costController.text = calc.effectiveUnitCost > 0
+          ? calc.effectiveUnitCost.toArsInput()
+          : '';
+      _costExplicitlyEdited = true;
+
+      _priceController.text = calc.effectiveUnitPrice > 0
+          ? calc.effectiveUnitPrice.toArsInput()
+          : '';
+      _subtotalController.text = calc.effectiveLineSubtotal > 0
+          ? calc.effectiveLineSubtotal.toArsInput()
+          : '';
+      _manualSubtotalOverride = calc.exactManualSubtotal;
+      _priceExplicitlyEdited =
+          _freightPriceImpact != SupplierFreightPriceImpact.absorb ||
+              (!_isTempOrUnregistered &&
+                  (anchorPrice - _defaultCartPriceForQuantity(qty)).abs() >=
+                      0.005);
+
+      if (calc.effectiveUnitCost > 0 && calc.effectiveUnitPrice > 0) {
+        _marginController.text = calc.resultingMarginPct.toCleanMargin();
+      }
+      _syncDiscountFieldFromUnitPrice(calc.effectiveUnitPrice, qty);
+    }
+
+    _isUpdatingCalc = false;
+    setState(() {});
+  }
+
+  void _toggleSupplierFreightPanel() {
+    setState(() {
+      _showSupplierFreightPanel = !_showSupplierFreightPanel;
+      if (_showSupplierFreightPanel && _parsedFreightRawInput <= 0.004) {
+        final currentPrice = _parseArs(_priceController.text);
+        if (currentPrice > 0) {
+          _anchorSellingPriceBeforeFreight = currentPrice;
+        }
+        _baseCostBeforeFreight = _parseArs(_costController.text);
+      }
+    });
+    if (_showSupplierFreightPanel) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) {
+          _freightFocus.requestFocus();
+          _freightValueController.selection = TextSelection(
+            baseOffset: 0,
+            extentOffset: _freightValueController.text.length,
+          );
+        }
+      });
+    }
+  }
+
+  void _setFreightInputMode(SupplierFreightInputMode mode) {
+    if (_freightInputMode == mode) return;
+    _freightInputMode = mode;
+    _freightValueController.clear();
+    _reapplySupplierFreight();
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) _freightFocus.requestFocus();
+    });
+  }
+
+  void _setFreightPriceImpact(SupplierFreightPriceImpact impact) {
+    if (_freightPriceImpact == impact) return;
+    _freightPriceImpact = impact;
+    if (impact == SupplierFreightPriceImpact.absorb) {
+      _updateCatalogCostOnly = false;
+    }
+    _reapplySupplierFreight();
+  }
+
+  void _applyQuickFreightPctChip(double pct) {
+    _freightInputMode = SupplierFreightInputMode.percentOfCost;
+    final current = _parseDouble(_freightValueController.text);
+    if ((current - pct).abs() < 0.05) {
+      _freightValueController.clear();
+    } else {
+      _freightValueController.text = pct.toCleanMargin();
+    }
+    _reapplySupplierFreight();
+  }
+
+  void _clearSupplierFreight() {
+    _freightValueController.clear();
+    _updateCatalogCostOnly = false;
+    _reapplySupplierFreight();
+  }
+
   void _restoreCatalogPrices() {
     _isUpdatingCalc = true;
     final qty = _currentQty;
@@ -662,6 +930,29 @@ class _PosRenameCartItemDialogState extends State<PosRenameCartItemDialog> {
         ? (((origPrice - origCost) / origCost) * 100.0).toCleanMargin()
         : '';
     _discountPctController.clear();
+    final productHasBreakdown =
+        !_isTempOrUnregistered && widget.item.product.hasSupplierFreightBreakdown;
+    if (productHasBreakdown) {
+      _loadedFromCatalogBreakdown = true;
+      _baseCostBeforeFreight = widget.item.product.baseCostPrice ?? origCost;
+      final savedMode =
+          (widget.item.product.supplierFreightMode ?? '').trim().toLowerCase();
+      final savedRaw = widget.item.product.supplierFreightRawValue ?? 0.0;
+      if (savedMode == 'percent_of_cost' && savedRaw > 0.004) {
+        _freightInputMode = SupplierFreightInputMode.percentOfCost;
+        _freightValueController.text = savedRaw.toCleanMargin();
+      } else {
+        _freightInputMode = SupplierFreightInputMode.perUnit;
+        _freightValueController.text =
+            (widget.item.product.supplierFreightCost ?? 0.0).toArsInput();
+      }
+    } else {
+      _loadedFromCatalogBreakdown = false;
+      _freightValueController.clear();
+      _baseCostBeforeFreight = origCost;
+    }
+    _freightPriceImpact = SupplierFreightPriceImpact.absorb;
+    _anchorSellingPriceBeforeFreight = origPrice;
     _manualSubtotalOverride = null;
     final rawIva = widget.item.product.ivaRate;
     _ivaRate = const [0.0, 10.5, 21.0, 27.0].contains(rawIva) ? rawIva : 21.0;
@@ -669,6 +960,7 @@ class _PosRenameCartItemDialogState extends State<PosRenameCartItemDialog> {
     _costExplicitlyEdited = false;
     _restoredToCatalogPrices = true;
     _updateCatalogInDb = false;
+    _updateCatalogCostOnly = false;
     _updateCatalogName = false;
     _isUpdatingCalc = false;
     setState(() {});
@@ -758,6 +1050,535 @@ class _PosRenameCartItemDialogState extends State<PosRenameCartItemDialog> {
     return calc;
   }
 
+  String get _restorePricesButtonLabel {
+    final costChanged = _hasCostPriceChanged;
+    final sellingChanged =
+        _hasSellingPriceChanged || widget.item.hasManualSellingPriceOverride;
+    if (costChanged && !sellingChanged && !_hasIvaRateChanged) {
+      return 'Restaurar costo (\$${_catalogBaseCostPrice.toArsInput()})';
+    }
+    if (!costChanged && sellingChanged && !_hasIvaRateChanged) {
+      return 'Restaurar precio (\$${_catalogDefaultCartPrice.toArsInput()})';
+    }
+    return 'Restaurar originales';
+  }
+
+  Widget _buildSupplierFreightSection({
+    required String unitShortLabel,
+    required bool isHardwareFractional,
+  }) {
+    final baseCost = _baseCostBeforeFreight;
+    final anchorPrice = _anchorSellingPriceBeforeFreight > 0
+        ? _anchorSellingPriceBeforeFreight
+        : _catalogDefaultCartPrice;
+    final qty = _currentQty;
+    final raw = _parsedFreightRawInput;
+    final fCalc = _activeFreightCalc;
+    final hasFreight = fCalc != null && fCalc.unitFreight > 0.004;
+    final currentPct = _freightInputMode == SupplierFreightInputMode.percentOfCost
+        ? _parseDouble(_freightValueController.text)
+        : 0.0;
+    final bothCostAndSellingChanged =
+        !_isTempOrUnregistered && _hasCostPriceChanged && _hasSellingPriceChanged;
+
+    final absorbPreview = raw > 0.004
+        ? SupplierFreightCalculator.calculateLineFreight(
+            baseUnitCost: baseCost,
+            anchorSellingPrice: anchorPrice,
+            quantity: qty,
+            inputMode: _freightInputMode,
+            rawInputValue: raw,
+            priceImpact: SupplierFreightPriceImpact.absorb,
+          )
+        : null;
+    final passPreview = raw > 0.004
+        ? SupplierFreightCalculator.calculateLineFreight(
+            baseUnitCost: baseCost,
+            anchorSellingPrice: anchorPrice,
+            quantity: qty,
+            inputMode: _freightInputMode,
+            rawInputValue: raw,
+            priceImpact: SupplierFreightPriceImpact.passThroughExact,
+          )
+        : null;
+    final keepPreview = raw > 0.004
+        ? SupplierFreightCalculator.calculateLineFreight(
+            baseUnitCost: baseCost,
+            anchorSellingPrice: anchorPrice,
+            quantity: qty,
+            inputMode: _freightInputMode,
+            rawInputValue: raw,
+            priceImpact: SupplierFreightPriceImpact.keepMargin,
+          )
+        : null;
+
+    final baseMarginPct = (baseCost > 0.004 && anchorPrice > 0)
+        ? (((anchorPrice - baseCost) / baseCost) * 100.0)
+        : 0.0;
+
+    final qtyUnitDisplay = isHardwareFractional
+        ? unitShortLabel
+        : (_isSoldByWeight ? 'kg' : 'u.');
+    final batchModeLabel = (qty - 1.0).abs() > 0.0005
+        ? 'Total entre las ${_formatQtyForInput(qty)} $qtyUnitDisplay'
+        : 'Total del envío';
+
+    Widget buildModeChip({
+      required Key key,
+      required SupplierFreightInputMode mode,
+      required String label,
+    }) {
+      final selected = _freightInputMode == mode;
+      return InkWell(
+        key: key,
+        borderRadius: BorderRadius.circular(7),
+        onTap: () => _setFreightInputMode(mode),
+        child: Container(
+          padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 6),
+          decoration: BoxDecoration(
+            color: selected ? const Color(0xFFD97706) : Colors.white,
+            borderRadius: BorderRadius.circular(7),
+            border: Border.all(
+              color: selected
+                  ? const Color(0xFFD97706)
+                  : const Color(0xFFCBD5E1),
+            ),
+          ),
+          child: Text(
+            label,
+            style: TextStyle(
+              fontSize: 11.5,
+              fontWeight: FontWeight.w700,
+              color: selected ? Colors.white : const Color(0xFF334155),
+            ),
+          ),
+        ),
+      );
+    }
+
+    Widget buildImpactCard({
+      required Key key,
+      required SupplierFreightPriceImpact impact,
+      required String title,
+      required String subtitle,
+    }) {
+      final selected = _freightPriceImpact == impact;
+      return InkWell(
+        key: key,
+        borderRadius: BorderRadius.circular(8),
+        onTap: () => _setFreightPriceImpact(impact),
+        child: Container(
+          padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 7),
+          decoration: BoxDecoration(
+            color: selected ? const Color(0xFFEFF6FF) : Colors.white,
+            borderRadius: BorderRadius.circular(8),
+            border: Border.all(
+              color: selected
+                  ? const Color(0xFF1D4ED8)
+                  : const Color(0xFFCBD5E1),
+              width: selected ? 1.4 : 1.0,
+            ),
+          ),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(
+                title,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(
+                  fontSize: 11.3,
+                  fontWeight: FontWeight.w800,
+                  color: selected
+                      ? const Color(0xFF1E3A8A)
+                      : const Color(0xFF1E293B),
+                ),
+              ),
+              const SizedBox(height: 2),
+              Text(
+                subtitle,
+                maxLines: 2,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(
+                  fontSize: 10.6,
+                  fontWeight: FontWeight.w600,
+                  color: selected
+                      ? const Color(0xFF1D4ED8)
+                      : const Color(0xFF64748B),
+                ),
+              ),
+            ],
+          ),
+        ),
+      );
+    }
+
+    return Container(
+      key: const Key('rename_supplier_freight_panel'),
+      padding: const EdgeInsets.all(10),
+      decoration: BoxDecoration(
+        color: const Color(0xFFFFFBEB),
+        borderRadius: BorderRadius.circular(10),
+        border: Border.all(color: const Color(0xFFFCD34D)),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          // ── Fila 1: Campo Costo de envío + Selector de modo + Chips rápidos ──
+          Wrap(
+            spacing: 6,
+            runSpacing: 6,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            children: [
+              const Icon(
+                Icons.local_shipping_rounded,
+                size: 15,
+                color: Color(0xFFB45309),
+              ),
+              const Text(
+                'Envío del proveedor:',
+                style: TextStyle(
+                  fontSize: 12,
+                  fontWeight: FontWeight.w800,
+                  color: Color(0xFF78350F),
+                ),
+              ),
+              SizedBox(
+                width: 150,
+                child: TextFormField(
+                  key: const Key('rename_supplier_freight_input'),
+                  controller: _freightValueController,
+                  focusNode: _freightFocus,
+                  keyboardType:
+                      _freightInputMode == SupplierFreightInputMode.percentOfCost
+                          ? const TextInputType.numberWithOptions(decimal: true)
+                          : TextInputType.number,
+                  inputFormatters:
+                      _freightInputMode == SupplierFreightInputMode.percentOfCost
+                          ? [
+                              FilteringTextInputFormatter.allow(
+                                  RegExp(r'[0-9.,]')),
+                            ]
+                          : const [ArsThousandsInputFormatter()],
+                  onChanged: (_) => _reapplySupplierFreight(),
+                  onFieldSubmitted: (_) => _submit(),
+                  style: const TextStyle(
+                    fontSize: 12.5,
+                    fontWeight: FontWeight.w800,
+                    color: Color(0xFF78350F),
+                  ),
+                  decoration: InputDecoration(
+                    labelText: 'Costo de envío (\$ / %)',
+                    labelStyle: const TextStyle(fontSize: 11),
+                    prefixText: _freightInputMode ==
+                            SupplierFreightInputMode.percentOfCost
+                        ? null
+                        : '\$ ',
+                    suffixText: _freightInputMode ==
+                            SupplierFreightInputMode.percentOfCost
+                        ? '%'
+                        : null,
+                    suffixIcon: _freightValueController.text.trim().isNotEmpty
+                        ? IconButton(
+                            key: const Key('rename_supplier_freight_clear_btn'),
+                            tooltip: 'Quitar flete de proveedor',
+                            padding: EdgeInsets.zero,
+                            constraints: const BoxConstraints(
+                              minWidth: 26,
+                              minHeight: 26,
+                            ),
+                            icon: const Icon(Icons.close_rounded, size: 15),
+                            onPressed: _clearSupplierFreight,
+                          )
+                        : null,
+                    filled: true,
+                    fillColor: Colors.white,
+                    contentPadding:
+                        const EdgeInsets.symmetric(horizontal: 9, vertical: 7),
+                    border: OutlineInputBorder(
+                      borderRadius: BorderRadius.circular(8),
+                    ),
+                    isDense: true,
+                  ),
+                ),
+              ),
+              buildModeChip(
+                key: const Key('freight_mode_per_unit'),
+                mode: SupplierFreightInputMode.perUnit,
+                label: 'Por unidad',
+              ),
+              buildModeChip(
+                key: const Key('freight_mode_total_batch'),
+                mode: SupplierFreightInputMode.totalBatch,
+                label: batchModeLabel,
+              ),
+              buildModeChip(
+                key: const Key('freight_mode_pct_cost'),
+                mode: SupplierFreightInputMode.percentOfCost,
+                label: '% del costo',
+              ),
+              if (_freightInputMode ==
+                  SupplierFreightInputMode.percentOfCost) ...[
+                for (final pct in const [5.0, 8.0, 10.0, 15.0])
+                  InkWell(
+                    borderRadius: BorderRadius.circular(6),
+                    onTap: () => _applyQuickFreightPctChip(pct),
+                    child: Container(
+                      padding: const EdgeInsets.symmetric(
+                          horizontal: 7, vertical: 4),
+                      decoration: BoxDecoration(
+                        color: (currentPct - pct).abs() < 0.05
+                            ? const Color(0xFFD97706)
+                            : Colors.white,
+                        borderRadius: BorderRadius.circular(6),
+                        border: Border.all(color: const Color(0xFFF59E0B)),
+                      ),
+                      child: Text(
+                        '+${pct.toInt()}%',
+                        style: TextStyle(
+                          fontSize: 11,
+                          fontWeight: FontWeight.w700,
+                          color: (currentPct - pct).abs() < 0.05
+                              ? Colors.white
+                              : const Color(0xFF92400E),
+                        ),
+                      ),
+                    ),
+                  ),
+              ],
+            ],
+          ),
+          const SizedBox(height: 8),
+
+          // ── Fila 2: 3 tarjetitas parejas con vista previa en vivo ──
+          LayoutBuilder(
+            builder: (ctx, constraints) {
+              final cardAbsorb = buildImpactCard(
+                key: const Key('freight_impact_absorb'),
+                impact: SupplierFreightPriceImpact.absorb,
+                title: '🔒 No subir el precio',
+                subtitle: absorbPreview != null
+                    ? (baseCost > 0.004
+                        ? 'Venta queda en \$${absorbPreview.effectiveUnitPrice.toCurrency()} · Ganás ${absorbPreview.resultingMarginPct.toCleanMargin()}%'
+                        : 'Venta queda en \$${absorbPreview.effectiveUnitPrice.toCurrency()}')
+                    : 'Venta queda en \$${anchorPrice.toCurrency()}',
+              );
+              final cardPass = buildImpactCard(
+                key: const Key('freight_impact_passthrough'),
+                impact: SupplierFreightPriceImpact.passThroughExact,
+                title: '➕ Recargar solo el flete',
+                subtitle: passPreview != null
+                    ? 'Venta pasa a \$${passPreview.effectiveUnitPrice.toCurrency()} (+\$${passPreview.unitFreight.toCurrency()}/u)'
+                    : 'Suma el flete exacto al precio de venta',
+              );
+              final cardKeep = buildImpactCard(
+                key: const Key('freight_impact_keep_margin'),
+                impact: SupplierFreightPriceImpact.keepMargin,
+                title: baseMarginPct > 0.04
+                    ? '📈 Mismo margen (${baseMarginPct.toCleanMargin()}%)'
+                    : '📈 Mismo margen',
+                subtitle: keepPreview != null
+                    ? 'Venta pasa a \$${keepPreview.effectiveUnitPrice.toCurrency()} (flete + margen)'
+                    : 'Mantiene tu porcentaje de margen actual',
+              );
+
+              if (constraints.maxWidth < 460) {
+                return Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    cardAbsorb,
+                    const SizedBox(height: 6),
+                    cardPass,
+                    const SizedBox(height: 6),
+                    cardKeep,
+                  ],
+                );
+              }
+              return Row(
+                children: [
+                  Expanded(child: cardAbsorb),
+                  const SizedBox(width: 6),
+                  Expanded(child: cardPass),
+                  const SizedBox(width: 6),
+                  Expanded(child: cardKeep),
+                ],
+              );
+            },
+          ),
+
+          // ── Protección cuando el artículo tiene Costo Base = $0 ──
+          if (hasFreight && baseCost <= 0.004) ...[
+            const SizedBox(height: 8),
+            Container(
+              key: const Key('freight_zero_base_cost_warning'),
+              padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 6),
+              decoration: BoxDecoration(
+                color: const Color(0xFFFEF3C7),
+                borderRadius: BorderRadius.circular(8),
+                border: Border.all(color: const Color(0xFFF59E0B)),
+              ),
+              child: const Row(
+                children: [
+                  Icon(
+                    Icons.warning_amber_rounded,
+                    size: 16,
+                    color: Color(0xFFB45309),
+                  ),
+                  SizedBox(width: 6),
+                  Expanded(
+                    child: Text(
+                      'Este producto tiene Costo base \$0 en catálogo. Ingresá su costo real arriba para calcular el margen exacto (este flete aislado no distorsionará tus reportes de ganancia).',
+                      style: TextStyle(
+                        fontSize: 11,
+                        fontWeight: FontWeight.w700,
+                        color: Color(0xFF92400E),
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ],
+
+          // ── Fila 3: Resumen y guardado claro sin doble sentido ──
+          if (hasFreight) ...[
+            const SizedBox(height: 8),
+            Container(
+              padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 7),
+              decoration: BoxDecoration(
+                color: Colors.white,
+                borderRadius: BorderRadius.circular(8),
+                border: Border.all(color: const Color(0xFFFDE68A)),
+              ),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    'Costo Lista: \$${baseCost.toCurrency()} + Flete: \$${fCalc.unitFreight.toCurrency()}/u '
+                    '→ Costo Real: \$${fCalc.effectiveUnitCost.toCurrency()}'
+                    '${baseCost > 0.004 ? ' · Margen real: ${fCalc.resultingMarginPct.toCleanMargin()}%' : ''}',
+                    style: const TextStyle(
+                      fontSize: 11.5,
+                      fontWeight: FontWeight.w700,
+                      color: Color(0xFF78350F),
+                    ),
+                  ),
+                  if (!_isTempOrUnregistered) ...[
+                    const SizedBox(height: 5),
+                    InkWell(
+                      key: const Key('freight_save_catalog_toggle'),
+                      onTap: () => setState(() {
+                        _updateCatalogInDb = !_updateCatalogInDb;
+                        if (!_updateCatalogInDb) {
+                          _updateCatalogCostOnly = false;
+                        }
+                      }),
+                      child: Row(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          SizedBox(
+                            width: 20,
+                            height: 20,
+                            child: Checkbox(
+                              value: _updateCatalogInDb,
+                              activeColor: const Color(0xFF2563EB),
+                              onChanged: (v) => setState(() {
+                                _updateCatalogInDb = v ?? false;
+                                if (!_updateCatalogInDb) {
+                                  _updateCatalogCostOnly = false;
+                                }
+                              }),
+                            ),
+                          ),
+                          const SizedBox(width: 6),
+                          Expanded(
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Text(
+                                  'Guardar este costo (\$${fCalc.effectiveUnitCost.toArsInput()}) fijo en el Catálogo',
+                                  style: TextStyle(
+                                    fontSize: 11.5,
+                                    fontWeight: FontWeight.w800,
+                                    color: _updateCatalogInDb
+                                        ? const Color(0xFF1D4ED8)
+                                        : const Color(0xFF334155),
+                                  ),
+                                ),
+                                Text(
+                                  _updateCatalogInDb
+                                      ? (bothCostAndSellingChanged
+                                          ? 'Elegí abajo si querés guardar Costo y Precio o únicamente el nuevo Costo.'
+                                          : 'Se guardará únicamente el nuevo Costo en el Catálogo sin tocar el Precio de Venta.')
+                                      : 'Sin marcar: aplica solo a esta venta sin modificar el Catálogo.',
+                                  style: TextStyle(
+                                    fontSize: 10.8,
+                                    fontWeight: FontWeight.w600,
+                                    color: _updateCatalogInDb
+                                        ? const Color(0xFF1E40AF)
+                                        : const Color(0xFF64748B),
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                    if (_updateCatalogInDb &&
+                        _freightInputMode ==
+                            SupplierFreightInputMode.totalBatch) ...[
+                      const SizedBox(height: 4),
+                      Text(
+                        'ℹ️ Calculado por total del envío: quedará persistido en el Catálogo un costo unitario exacto de \$${fCalc.effectiveUnitCost.toCurrency()} por unidad.',
+                        style: const TextStyle(
+                          fontSize: 10.8,
+                          fontWeight: FontWeight.w700,
+                          color: Color(0xFF1E40AF),
+                        ),
+                      ),
+                    ],
+                    if (_updateCatalogInDb && bothCostAndSellingChanged) ...[
+                      const SizedBox(height: 5),
+                      Wrap(
+                        spacing: 6,
+                        runSpacing: 4,
+                        children: [
+                          ChoiceChip(
+                            key: const Key('freight_db_save_both_chip'),
+                            label: const Text(
+                              'Guardar Costo y Precio',
+                              style: TextStyle(fontSize: 11),
+                            ),
+                            selected: !_updateCatalogCostOnly,
+                            visualDensity: VisualDensity.compact,
+                            onSelected: (_) => setState(
+                                () => _updateCatalogCostOnly = false),
+                          ),
+                          ChoiceChip(
+                            key: const Key('freight_db_save_cost_only_chip'),
+                            label: Text(
+                              'Guardar solo el Costo (\$${fCalc.effectiveUnitCost.toArsInput()})',
+                              style: const TextStyle(fontSize: 11),
+                            ),
+                            selected: _updateCatalogCostOnly,
+                            visualDensity: VisualDensity.compact,
+                            onSelected: (_) =>
+                                setState(() => _updateCatalogCostOnly = true),
+                          ),
+                        ],
+                      ),
+                    ],
+                  ],
+                ],
+              ),
+            ),
+          ],
+        ],
+      ),
+    );
+  }
+
   double get _customerSavingsAmount {
     final refSub = _catalogDefaultCartPrice * _currentQty;
     final effSub = _effectiveLineSubtotal;
@@ -829,13 +1650,33 @@ class _PosRenameCartItemDialogState extends State<PosRenameCartItemDialog> {
     final shouldUpdatePriceCostInDb = !_isTempOrUnregistered &&
         _updateCatalogInDb &&
         (sellingChanged || costChanged);
+    final effectiveCostOnlyInDb =
+        shouldUpdatePriceCostInDb && costChanged && _updateCatalogCostOnly;
+    final willPersistSellingPriceInDb =
+        shouldUpdatePriceCostInDb && sellingChanged && !effectiveCostOnlyInDb;
     final updateIvaInDb = !_isTempOrUnregistered && ivaChanged;
+    final activeFreight = _activeFreightCalc;
+    final hasActiveFreight =
+        activeFreight != null && activeFreight.unitFreight > 0.004;
+    final hasTemporaryCartFreight = !shouldUpdatePriceCostInDb &&
+        hasActiveFreight &&
+        (!_loadedFromCatalogBreakdown ||
+            costChanged ||
+            _freightPriceImpact != SupplierFreightPriceImpact.absorb);
+    final String? persistedFreightModeCode =
+        (shouldUpdatePriceCostInDb && costChanged && hasActiveFreight)
+            ? (_freightInputMode == SupplierFreightInputMode.percentOfCost
+                ? 'percent_of_cost'
+                : (_freightInputMode == SupplierFreightInputMode.totalBatch
+                    ? 'total_batch'
+                    : 'per_unit'))
+            : null;
 
     final preserveUneditedAgreedPrice = widget.item.hasAgreedPrice &&
         !_priceExplicitlyEdited &&
         !_restoredToCatalogPrices &&
         _manualSubtotalOverride == null &&
-        !shouldUpdatePriceCostInDb &&
+        !willPersistSellingPriceInDb &&
         parsedPrice != null &&
         (parsedPrice - widget.item.agreedUnitPrice!).abs() < 0.005;
 
@@ -851,14 +1692,14 @@ class _PosRenameCartItemDialogState extends State<PosRenameCartItemDialog> {
         clearManualUnitPrice: !_isTempOrUnregistered &&
             !preserveUneditedAgreedPrice &&
             !sellingChanged &&
-            !shouldUpdatePriceCostInDb,
+            !willPersistSellingPriceInDb,
         newCostPrice: costChanged ? (parsedCost ?? 0.0) : null,
         clearManualCostPrice:
             !_isTempOrUnregistered && !costChanged && !shouldUpdatePriceCostInDb,
         newManualSubtotal:
-            shouldUpdatePriceCostInDb ? null : _manualSubtotalOverride,
+            willPersistSellingPriceInDb ? null : _manualSubtotalOverride,
         clearManualSubtotal:
-            _manualSubtotalOverride == null || shouldUpdatePriceCostInDb,
+            _manualSubtotalOverride == null || willPersistSellingPriceInDb,
         newQuantity: qtyChanged ? qty : null,
         newIvaRate: ivaChanged ? _ivaRate : null,
         ivaRateChanged: ivaChanged,
@@ -871,6 +1712,31 @@ class _PosRenameCartItemDialogState extends State<PosRenameCartItemDialog> {
         shelfStockChanged: shelfChanged,
         sellingPriceChanged: sellingChanged,
         costPriceChanged: costChanged,
+        updateCatalogCostOnly: effectiveCostOnlyInDb,
+        supplierFreightPerUnit:
+            hasTemporaryCartFreight ? activeFreight.unitFreight : null,
+        supplierFreightInputMode:
+            hasTemporaryCartFreight ? _freightInputMode : null,
+        supplierFreightInputValue:
+            hasTemporaryCartFreight ? _parsedFreightRawInput : null,
+        supplierFreightPriceImpact:
+            hasTemporaryCartFreight ? _freightPriceImpact : null,
+        clearSupplierFreight: !hasTemporaryCartFreight,
+        catalogBaseCostPrice:
+            (shouldUpdatePriceCostInDb && costChanged && hasActiveFreight)
+                ? _baseCostBeforeFreight
+                : null,
+        catalogFreightCost:
+            (shouldUpdatePriceCostInDb && costChanged && hasActiveFreight)
+                ? activeFreight.unitFreight
+                : null,
+        catalogFreightMode: persistedFreightModeCode,
+        catalogFreightRawValue:
+            (shouldUpdatePriceCostInDb && costChanged && hasActiveFreight)
+                ? _parsedFreightRawInput
+                : null,
+        clearCatalogFreightBreakdown:
+            shouldUpdatePriceCostInDb && costChanged && !hasActiveFreight,
       ),
     );
   }
@@ -891,8 +1757,11 @@ class _PosRenameCartItemDialogState extends State<PosRenameCartItemDialog> {
           : 'El Costo no se modifica.';
       return 'Se guardará el nuevo Precio de Venta (\$${parsedPrice.toArsInput()}) en la Base de Datos. $costInfo';
     }
-    if (sellingChanged && costChanged) {
+    if (sellingChanged && costChanged && !_updateCatalogCostOnly) {
       return 'Se guardarán en la Base de Datos el nuevo Precio de Venta (\$${parsedPrice.toArsInput()}) y el nuevo Costo (\$${parsedCost.toArsInput()}).';
+    }
+    if (sellingChanged && costChanged && _updateCatalogCostOnly) {
+      return 'Se guardará SOLO el nuevo Costo (\$${parsedCost.toArsInput()}) en la Base de Datos (el Precio de Venta en Catálogo queda en \$${_catalogBaseSellingPrice.toArsInput()}, cobrando \$${parsedPrice.toArsInput()} únicamente en este ticket).';
     }
     return 'Se guardará el nuevo Costo (\$${parsedCost.toArsInput()}) en la Base de Datos (el Precio de Venta se mantiene en \$${_catalogBaseSellingPrice.toArsInput()}).';
   }
@@ -1018,7 +1887,7 @@ class _PosRenameCartItemDialogState extends State<PosRenameCartItemDialog> {
           icon: Icons.edit_note_rounded,
           accent:
               _hasAnyDbChange ? AppModalAccent.blue : AppModalAccent.indigo,
-          maxWidth: 700,
+          maxWidth: 760,
           expandBody: false,
           bodyPadding: const EdgeInsets.fromLTRB(20, 14, 20, 14),
           body: Form(
@@ -1478,8 +2347,74 @@ class _PosRenameCartItemDialogState extends State<PosRenameCartItemDialog> {
                                 ),
                               ),
                             ),
+                            if (!widget.item.product.isCombo &&
+                                !widget.item.product.isService)
+                              Padding(
+                                padding: const EdgeInsets.only(right: 4),
+                                child: Builder(
+                                  builder: (_) {
+                                    final fCalc = _activeFreightCalc;
+                                    final hasFreight = fCalc != null &&
+                                        fCalc.unitFreight > 0.004;
+                                    return InkWell(
+                                      key: const Key(
+                                          'rename_supplier_freight_toggle_btn'),
+                                      borderRadius: BorderRadius.circular(8),
+                                      onTap: _toggleSupplierFreightPanel,
+                                      child: Container(
+                                        padding: const EdgeInsets.symmetric(
+                                          horizontal: 9,
+                                          vertical: 4,
+                                        ),
+                                        decoration: BoxDecoration(
+                                          color: hasFreight
+                                              ? const Color(0xFFFEF3C7)
+                                              : (_showSupplierFreightPanel
+                                                  ? const Color(0xFFE0E7FF)
+                                                  : Colors.white),
+                                          borderRadius:
+                                              BorderRadius.circular(8),
+                                          border: Border.all(
+                                            color: hasFreight
+                                                ? const Color(0xFFF59E0B)
+                                                : (_showSupplierFreightPanel
+                                                    ? const Color(0xFF6366F1)
+                                                    : const Color(0xFFCBD5E1)),
+                                          ),
+                                        ),
+                                        child: Row(
+                                          mainAxisSize: MainAxisSize.min,
+                                          children: [
+                                            Icon(
+                                              Icons.local_shipping_outlined,
+                                              size: 14,
+                                              color: hasFreight
+                                                  ? const Color(0xFFB45309)
+                                                  : const Color(0xFF4338CA),
+                                            ),
+                                            const SizedBox(width: 5),
+                                            Text(
+                                              hasFreight
+                                                  ? 'Flete +\$${fCalc.unitFreight.toCurrency()}/u'
+                                                  : '+ Flete Proveedor',
+                                              style: TextStyle(
+                                                fontSize: 11.5,
+                                                fontWeight: FontWeight.w700,
+                                                color: hasFreight
+                                                    ? const Color(0xFF92400E)
+                                                    : const Color(0xFF3730A3),
+                                              ),
+                                            ),
+                                          ],
+                                        ),
+                                      ),
+                                    );
+                                  },
+                                ),
+                              ),
                             if (showRestorePrices)
                               TextButton.icon(
+                                key: const Key('rename_restore_prices_btn'),
                                 onPressed: _restoreCatalogPrices,
                                 style: TextButton.styleFrom(
                                   padding: const EdgeInsets.symmetric(
@@ -1491,7 +2426,7 @@ class _PosRenameCartItemDialogState extends State<PosRenameCartItemDialog> {
                                 icon:
                                     const Icon(Icons.restore_rounded, size: 15),
                                 label: Text(
-                                  'Restaurar (\$${_catalogDefaultCartPrice.toArsInput()})',
+                                  _restorePricesButtonLabel,
                                   style: const TextStyle(
                                       fontSize: 11.5,
                                       fontWeight: FontWeight.w600),
@@ -1539,8 +2474,14 @@ class _PosRenameCartItemDialogState extends State<PosRenameCartItemDialog> {
                                     final effectiveCost = _hasCostPriceChanged
                                         ? _parseArs(_costController.text)
                                         : _catalogBaseCostPrice;
+                                    final dbSellingCandidate =
+                                        (_updateCatalogCostOnly &&
+                                                _hasCostPriceChanged)
+                                            ? _catalogBaseSellingPrice
+                                            : parsed;
                                     if (effectiveCost > 0 &&
-                                        parsed < effectiveCost - 0.005) {
+                                        dbSellingCandidate <
+                                            effectiveCost - 0.005) {
                                       return 'Menor al costo (\$${effectiveCost.toArsInput()})';
                                     }
                                   }
@@ -1643,6 +2584,17 @@ class _PosRenameCartItemDialogState extends State<PosRenameCartItemDialog> {
                             ),
                           ],
                         ),
+
+                        // ── Panel de Costo de Flete / Envío de Proveedor (Temporal o Catálogo BD) ──
+                        if (_showSupplierFreightPanel &&
+                            !widget.item.product.isCombo &&
+                            !widget.item.product.isService) ...[
+                          const SizedBox(height: 10),
+                          _buildSupplierFreightSection(
+                            unitShortLabel: unitShortLabel,
+                            isHardwareFractional: isHardwareFractional,
+                          ),
+                        ],
 
                         // ── Punto 1: Barra de Descuento Rápido por Línea (% chips + input + IVA AFIP en 1 sola línea) ──
                         if (!_isTempOrUnregistered) ...[

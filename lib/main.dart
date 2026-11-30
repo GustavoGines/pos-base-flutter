@@ -2165,7 +2165,15 @@ class _HomeDemoOnboardingGateState extends State<_HomeDemoOnboardingGate> {
     SettingsProvider settingsProv,
     AuthProvider authProv,
   ) {
-    if (_dialogTriggered || AppConfig.isMobile) return;
+    if (_dialogTriggered ||
+        AppConfig.isMobile ||
+        DemoOnboardingDialog.isCurrentlyOpen) {
+      return;
+    }
+    final modalRoute = ModalRoute.of(context);
+    if (modalRoute != null && !modalRoute.isCurrent) {
+      return;
+    }
     final settings = settingsProv.settings;
     if (!authProv.isAuthenticated ||
         !authProv.isAdmin ||
@@ -2178,12 +2186,26 @@ class _HomeDemoOnboardingGateState extends State<_HomeDemoOnboardingGate> {
     }
     _dialogTriggered = true;
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (!mounted) return;
+      if (!mounted || DemoOnboardingDialog.isCurrentlyOpen) return;
+      final currentRoute = ModalRoute.of(context);
+      if (currentRoute != null && !currentRoute.isCurrent) {
+        _dialogTriggered = false;
+        return;
+      }
+      final latest = settingsProv.settings;
+      if (latest == null ||
+          !latest.isTrial ||
+          !latest.isFreshEmptyStore ||
+          latest.demoOnboardingDismissed ||
+          latest.demoModeActive) {
+        return;
+      }
       final targetCtx = widget.navigatorKey.currentContext ?? context;
       DemoOnboardingDialog.show(
         targetCtx,
         verticalProfile: settingsProv.safeVerticalProfile,
-        trialDays: settings.remainingLicenseDays,
+        trialDays: latest.remainingLicenseDays,
+        navigatorKey: widget.navigatorKey,
       );
     });
   }

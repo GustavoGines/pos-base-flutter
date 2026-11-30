@@ -5,6 +5,8 @@ import 'package:provider/provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import 'package:frontend_desktop/core/network/api_client.dart';
+import 'package:frontend_desktop/features/cash_register/domain/entities/cash_register_shift.dart';
+import 'package:frontend_desktop/features/cash_register/presentation/providers/cash_register_provider.dart';
 import 'package:frontend_desktop/features/catalog/domain/entities/brand.dart';
 import 'package:frontend_desktop/features/catalog/domain/entities/category.dart';
 import 'package:frontend_desktop/features/catalog/domain/entities/product.dart';
@@ -49,6 +51,9 @@ class FakeSettingsProvider extends ChangeNotifier implements SettingsProvider {
 }
 
 class FakeSupplierProvider extends ChangeNotifier implements SupplierProvider {
+  Map<String, dynamic>? lastUpdatedPayload;
+  int? lastUpdatedInvoiceId;
+
   @override
   List<Supplier> get suppliers => const [];
 
@@ -57,6 +62,31 @@ class FakeSupplierProvider extends ChangeNotifier implements SupplierProvider {
 
   @override
   Future<void> fetchSuppliers({String? search}) async {}
+
+  @override
+  Future<bool> updateInvoice(int invoiceId, Map<String, dynamic> data,
+      {String? adminPin}) async {
+    lastUpdatedInvoiceId = invoiceId;
+    lastUpdatedPayload = Map<String, dynamic>.from(data);
+    return true;
+  }
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
+}
+
+class FakeCashRegisterProvider extends ChangeNotifier
+    implements CashRegisterProvider {
+  CashRegisterShift? currentShiftValue;
+
+  @override
+  CashRegisterShift? get currentShift => currentShiftValue;
+
+  @override
+  int? get activeRegisterId => 1;
+
+  @override
+  Future<void> checkCurrentShiftSilently({int? registerId}) async {}
 
   @override
   dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
@@ -131,7 +161,12 @@ class FakeCatalogProvider extends ChangeNotifier implements CatalogProvider {
   }
 
   @override
-  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
+  dynamic noSuchMethod(Invocation invocation) {
+    if (invocation.memberName == #loadProducts) {
+      return Future<void>.value();
+    }
+    return super.noSuchMethod(invocation);
+  }
 }
 
 class FakeApiClient implements ApiClient {
@@ -147,6 +182,7 @@ void main() {
   late FakePosProvider fakePos;
   late FakeCatalogProvider fakeCatalog;
   late FakeApiClient fakeApi;
+  late FakeCashRegisterProvider fakeCashRegister;
 
   setUp(() {
     SharedPreferences.setMockInitialValues({});
@@ -155,15 +191,22 @@ void main() {
     fakePos = FakePosProvider();
     fakeCatalog = FakeCatalogProvider();
     fakeApi = FakeApiClient();
+    fakeCashRegister = FakeCashRegisterProvider();
   });
 
-  Widget buildTestDialog({Size size = const Size(1024, 768), Map<String, dynamic>? initialInvoice}) {
+  Widget buildTestDialog({
+    Size size = const Size(1024, 768),
+    Map<String, dynamic>? initialInvoice,
+    String? authorizedAdminPin,
+  }) {
     return MultiProvider(
       providers: [
         ChangeNotifierProvider<SettingsProvider>.value(value: fakeSettings),
         ChangeNotifierProvider<SupplierProvider>.value(value: fakeSupplier),
         ChangeNotifierProvider<PosProvider>.value(value: fakePos),
         ChangeNotifierProvider<CatalogProvider>.value(value: fakeCatalog),
+        ChangeNotifierProvider<CashRegisterProvider>.value(
+            value: fakeCashRegister),
         Provider<ApiClient>.value(value: fakeApi),
       ],
       child: MaterialApp(
@@ -173,6 +216,7 @@ void main() {
               supplierId: 1,
               supplierName: 'Distribuidora Central S.A.',
               initialInvoice: initialInvoice,
+              authorizedAdminPin: authorizedAdminPin,
             ),
           ),
         ),
@@ -748,6 +792,257 @@ void main() {
         // El nuevo producto queda agregado automáticamente al listado de ítems del comprobante
         expect(find.textContaining('Azucar Ledesma'), findsWidgets);
         expect(find.widgetWithText(TextFormField, 'Nuevo PVP'), findsOneWidget);
+        expect(tester.takeException(), isNull);
+      },
+    );
+
+    testWidgets(
+      'BLOQ-01: Transporte externo en edición bloquea Efectivo Caja sin turno abierto y envía Transferencia atómica sin POST suelto',
+      (tester) async {
+        tester.view.physicalSize = const Size(1280, 900);
+        tester.view.devicePixelRatio = 1.0;
+        addTearDown(() {
+          tester.view.resetPhysicalSize();
+          tester.view.resetDevicePixelRatio();
+        });
+
+        // Sin turno abierto en CashRegisterProvider
+        fakeCashRegister.currentShiftValue = null;
+
+        final editInvoiceWithFreight = {
+          'id': 120,
+          'type': 'delivery_note',
+          'voucher_letter': null,
+          'affects_vat_book': false,
+          'amount': 20000.0,
+          'external_freight_amount': 4000.0,
+          'external_freight_cash_movement_id': 55,
+          'external_freight_paid_in_cash': true,
+          'external_freight_payment_method': 'transfer',
+          'external_freight_funding_source': 'owner_funds',
+          'external_freight_shift_closed': false,
+          'prorate_freight': true,
+          'freight_proration_mode': 'by_subtotal',
+          'items': [
+            {
+              'product_id': 81400,
+              'product_name': 'Cemento Loma Negra 50kg',
+              'quantity': 2,
+              'unit_cost': 10000.0,
+              'freight_per_unit': 2000.0,
+              'landed_unit_cost': 12000.0,
+              'previous_cost': 10000.0,
+              'current_selling_price': 18000.0,
+            },
+          ],
+        };
+
+        await tester.pumpWidget(
+          buildTestDialog(
+            initialInvoice: editInvoiceWithFreight,
+            authorizedAdminPin: '1234',
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        // En modo edición (_isEditing) muestra el control de pago de transporte hidratado en Transferencia
+        expect(
+          find.byKey(
+              const ValueKey('supplier_invoice_pay_external_freight_toggle')),
+          findsOneWidget,
+        );
+        expect(find.text('Transferencia'), findsOneWidget);
+
+        // Si elige 'Efectivo Caja' sin turno abierto, muestra advertencia y bloquea el guardado
+        await tester.ensureVisible(find.text('Efectivo Caja'));
+        await tester.tap(find.text('Efectivo Caja'));
+        await tester.pumpAndSettle();
+
+        expect(
+          find.textContaining('Sin turno abierto: abrí caja antes de guardar'),
+          findsOneWidget,
+        );
+
+        await tester.tap(find.text('GUARDAR CAMBIOS'));
+        await tester.pumpAndSettle();
+        await tester.pump(const Duration(seconds: 4));
+        await tester.pumpAndSettle();
+        expect(fakeSupplier.lastUpdatedPayload, isNull);
+
+        // Al elegir 'Transferencia' y guardar, envía el payload atómico único sin llamar a ApiClient.post
+        await tester.ensureVisible(find.text('Transferencia'));
+        await tester.tap(find.text('Transferencia'));
+        await tester.pumpAndSettle();
+
+        await tester.tap(find.text('GUARDAR CAMBIOS'));
+        await tester.pumpAndSettle();
+
+        expect(fakeSupplier.lastUpdatedInvoiceId, 120);
+        expect(fakeSupplier.lastUpdatedPayload, isNotNull);
+        expect(
+          fakeSupplier.lastUpdatedPayload!['register_external_freight_payment'],
+          isTrue,
+        );
+        expect(
+          fakeSupplier.lastUpdatedPayload!['external_freight_payment_method'],
+          'transfer',
+        );
+        expect(
+          fakeSupplier.lastUpdatedPayload!['external_freight_funding_source'],
+          'owner_funds',
+        );
+        expect(
+          fakeSupplier.lastUpdatedPayload!['external_freight_amount'],
+          4000.0,
+        );
+        expect(tester.takeException(), isNull);
+      },
+    );
+
+    testWidgets(
+      'BLOQ-NEW-01a: Edición con flete Efectivo Caja previo preserva turno original sin enviar shift_id ambiental',
+      (tester) async {
+        tester.view.physicalSize = const Size(1280, 900);
+        tester.view.devicePixelRatio = 1.0;
+        addTearDown(() {
+          tester.view.resetPhysicalSize();
+          tester.view.resetDevicePixelRatio();
+        });
+
+        fakeCashRegister.currentShiftValue = CashRegisterShift(
+          id: 99,
+          cashRegisterId: 1,
+          userId: 1,
+          openedAt: DateTime(2026, 11, 28, 9, 0),
+          openingBalance: 25000.0,
+          status: 'open',
+        );
+
+        final existingCashRegisterInvoice = {
+          'id': 121,
+          'type': 'delivery_note',
+          'invoice_number': 'REM-ORIG-01',
+          'voucher_letter': null,
+          'affects_vat_book': false,
+          'amount': 20000.0,
+          'external_freight_amount': 5000.0,
+          'external_freight_cash_movement_id': 77,
+          'external_freight_paid_in_cash': true,
+          'external_freight_payment_method': 'cash',
+          'external_freight_funding_source': 'cash_register',
+          'external_freight_shift_closed': false,
+          'prorate_freight': true,
+          'freight_proration_mode': 'by_subtotal',
+          'items': [
+            {
+              'product_id': 81400,
+              'product_name': 'Cemento Loma Negra 50kg',
+              'quantity': 2,
+              'unit_cost': 10000.0,
+              'freight_per_unit': 2500.0,
+              'landed_unit_cost': 12500.0,
+              'previous_cost': 10000.0,
+              'current_selling_price': 18000.0,
+            },
+          ],
+        };
+
+        await tester.pumpWidget(
+          buildTestDialog(
+            initialInvoice: existingCashRegisterInvoice,
+            authorizedAdminPin: '1234',
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        await tester.tap(find.text('GUARDAR CAMBIOS'));
+        await tester.pumpAndSettle();
+        await tester.pump(const Duration(seconds: 4));
+
+        expect(fakeSupplier.lastUpdatedInvoiceId, 121);
+        expect(fakeSupplier.lastUpdatedPayload, isNotNull);
+        expect(
+          fakeSupplier.lastUpdatedPayload!['register_external_freight_payment'],
+          isTrue,
+        );
+        expect(
+          fakeSupplier.lastUpdatedPayload!['external_freight_funding_source'],
+          'cash_register',
+        );
+        expect(
+          fakeSupplier.lastUpdatedPayload!
+              .containsKey('external_freight_cash_shift_id'),
+          isFalse,
+        );
+        expect(
+          fakeSupplier.lastUpdatedPayload!
+              .containsKey('external_freight_cash_register_id'),
+          isFalse,
+        );
+        expect(tester.takeException(), isNull);
+      },
+    );
+
+    testWidgets(
+      'BLOQ-NEW-01b: Edición con flete Efectivo Caja previo desde PC sin turno local no bloquea ni muestra falsa alerta',
+      (tester) async {
+        tester.view.physicalSize = const Size(1280, 900);
+        tester.view.devicePixelRatio = 1.0;
+        addTearDown(() {
+          tester.view.resetPhysicalSize();
+          tester.view.resetDevicePixelRatio();
+        });
+
+        fakeCashRegister.currentShiftValue = null;
+
+        final existingCashRegisterInvoice = {
+          'id': 122,
+          'type': 'delivery_note',
+          'invoice_number': 'REM-ORIG-02',
+          'voucher_letter': null,
+          'affects_vat_book': false,
+          'amount': 20000.0,
+          'external_freight_amount': 5000.0,
+          'external_freight_cash_movement_id': 78,
+          'external_freight_paid_in_cash': true,
+          'external_freight_payment_method': 'cash',
+          'external_freight_funding_source': 'cash_register',
+          'external_freight_shift_closed': false,
+          'prorate_freight': true,
+          'freight_proration_mode': 'by_subtotal',
+          'items': [
+            {
+              'product_id': 81400,
+              'product_name': 'Cemento Loma Negra 50kg',
+              'quantity': 2,
+              'unit_cost': 10000.0,
+              'freight_per_unit': 2500.0,
+              'landed_unit_cost': 12500.0,
+              'previous_cost': 10000.0,
+              'current_selling_price': 18000.0,
+            },
+          ],
+        };
+
+        await tester.pumpWidget(
+          buildTestDialog(
+            initialInvoice: existingCashRegisterInvoice,
+            authorizedAdminPin: '1234',
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        expect(
+          find.textContaining('Sin turno abierto: abrí caja antes de guardar'),
+          findsNothing,
+        );
+
+        await tester.tap(find.text('GUARDAR CAMBIOS'));
+        await tester.pumpAndSettle();
+        await tester.pump(const Duration(seconds: 4));
+
+        expect(fakeSupplier.lastUpdatedInvoiceId, 122);
+        expect(fakeSupplier.lastUpdatedPayload, isNotNull);
         expect(tester.takeException(), isNull);
       },
     );

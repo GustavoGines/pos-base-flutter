@@ -100,6 +100,9 @@ class UpdateService {
   /// (`localhost`, `127.0.0.1`, `::1` o cualquiera de las direcciones IPv4/IPv6
   /// de las interfaces de red locales de esta máquina).
   static Future<bool> doesApiUrlPointToThisMachine(String apiUrl) async {
+    if (!kIsWeb && Platform.isAndroid) {
+      return false;
+    }
     try {
       final uri = Uri.parse(apiUrl.trim());
       final host = uri.host.trim().toLowerCase();
@@ -274,6 +277,7 @@ class UpdateService {
     Duration interval = const Duration(minutes: 45),
     bool allowInDebug = false,
   }) {
+    if (!kIsWeb && Platform.isAndroid && _testHttpClient == null) return;
     if (_pollingTimer?.isActive == true) return;
     _pollingTimer = Timer.periodic(interval, (_) {
       if (kDebugMode && !allowInDebug && !_forceAllowInDebugForTest) return;
@@ -314,6 +318,23 @@ class UpdateService {
       channelNotifier.value = updateChannel;
       dismissedUpgradeVersionNotifier.value =
           prefs.getString('dismissed_upgrade_version');
+    }
+
+    if (!kIsWeb && Platform.isAndroid && _testHttpClient == null) {
+      final result = UpdateCheckResult(
+        channel: updateChannel,
+        serverChecked: false,
+      );
+      if (myGen == _checkGeneration) {
+        updateNotifier.value = result;
+        if (_activeChecksCount == 0) {
+          isCheckingNotifier.value = false;
+        }
+        if (isChannelSwitch) {
+          isSwitchingChannelNotifier.value = false;
+        }
+      }
+      return result;
     }
 
     if (kDebugMode && !allowInDebug && !_forceAllowInDebugForTest) {

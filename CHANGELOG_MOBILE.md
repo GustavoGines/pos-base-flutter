@@ -2,10 +2,11 @@
 Todos los cambios notables de la aplicacion movil de Android estan documentados aqui.
 
 
-## [2.2.1] - 2026-11-26
+## [2.2.1] - 2026-11-28
 ### Evolución Integral Caja4U Móvil v2.2.1
 - **Clientes Ágiles y Facturación ARCA:** Alta y edición rápida de clientes sin DNI obligatorio con búsqueda instantánea por teléfono y compatibilidad plena con emisión fiscal Factura A, B y C.
 - **Polirrubro Inteligente y Modo Exploración:** Aislamiento preciso de perfiles operativos según los rubros contratados en planes mixtos y sincronización transparente con el Modo Exploración de prueba.
+- **Estabilidad Android 14 / 15 / 16 y Bluetooth:** Corrección definitiva del cierre inesperado al destruir o rotar `MainActivity` (`RECEIVER_NOT_EXPORTED` en `USBPrinterService` y guardas `isInitialized` sobre `bluetoothService`), manteniendo Bluetooth/Ubicación listos y compatibilidad 100% hacia atrás con servidores `v1.8.5`.
 - **Modo Técnico y Estabilidad:** Alternancia limpia de canal en Configuración de Red (7 toques con reversión segura a canal Estable) y mejoras generales de rendimiento y conectividad.
 
 ## [2.1.1] - 2026-11-20

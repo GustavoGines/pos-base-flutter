@@ -5,6 +5,7 @@ import 'package:provider/provider.dart';
 import 'package:frontend_desktop/core/presentation/widgets/app_modal_shell.dart';
 import 'package:frontend_desktop/core/presentation/widgets/compact_date_range_picker_dialog.dart';
 import 'package:frontend_desktop/core/theme/app_theme.dart';
+import 'package:frontend_desktop/core/utils/currency_formatter.dart';
 import '../../../../core/constants/app_permissions.dart';
 import '../../../auth/presentation/widgets/admin_pin_dialog.dart';
 import '../../../catalog/presentation/providers/catalog_provider.dart';
@@ -288,6 +289,11 @@ class _SupplierDocumentDetailDialogState extends State<SupplierDocumentDetailDia
         0.0;
     final taxAmount = double.tryParse((_doc['tax_amount'] ?? 0).toString()) ?? 0.0;
     final freightAmount = double.tryParse((_doc['freight_amount'] ?? 0).toString()) ?? 0.0;
+    final prorateFreight = _doc['prorate_freight'] == true ||
+        _doc['prorate_freight'] == 1 ||
+        _doc['prorate_freight']?.toString().toLowerCase() == 'true';
+    final externalFreightAmount =
+        double.tryParse((_doc['external_freight_amount'] ?? 0).toString()) ?? 0.0;
     final discountAmount = double.tryParse((_doc['discount_amount'] ?? 0).toString()) ?? 0.0;
 
     final isEdited = _doc['is_edited'] == true ||
@@ -692,17 +698,26 @@ class _SupplierDocumentDetailDialogState extends State<SupplierDocumentDetailDia
               children: [
                 if (freightAmount > 0)
                   Text(
-                    'Flete: ${currency.format(freightAmount)}',
+                    'Flete en Factura: \$${freightAmount.toCurrency()}${prorateFreight ? ' (repartido en costos)' : ''}',
                     style: const TextStyle(color: Colors.white70, fontSize: 13),
+                  ),
+                if (externalFreightAmount > 0.004)
+                  Text(
+                    '🚚 Transporte Aparte: \$${externalFreightAmount.toCurrency()} (en costos)',
+                    style: const TextStyle(
+                      color: Color(0xFFFDE68A),
+                      fontSize: 13,
+                      fontWeight: FontWeight.w700,
+                    ),
                   ),
                 if (taxAmount > 0)
                   Text(
-                    'Impuestos: ${currency.format(taxAmount)}',
+                    'Impuestos: \$${taxAmount.toCurrency()}',
                     style: const TextStyle(color: Colors.white70, fontSize: 13),
                   ),
                 if (discountAmount > 0)
                   Text(
-                    'Descuento: -${currency.format(discountAmount)}',
+                    'Descuento: -\$${discountAmount.toCurrency()}',
                     style: const TextStyle(color: Colors.greenAccent, fontSize: 13),
                   ),
               ],
@@ -719,7 +734,7 @@ class _SupplierDocumentDetailDialogState extends State<SupplierDocumentDetailDia
                   ),
                 ),
                 Text(
-                  currency.format(totalAmount),
+                  '\$${totalAmount.toCurrency()}',
                   style: TextStyle(
                     color: Colors.white,
                     fontWeight: FontWeight.w900,
@@ -867,6 +882,15 @@ class _SupplierDocumentDetailDialogState extends State<SupplierDocumentDetailDia
                       ? double.tryParse(item['previous_cost'].toString())
                       : null;
                   final unitCost = double.tryParse((item['unit_cost'] ?? 0).toString()) ?? 0.0;
+                  final freightPerUnit =
+                      double.tryParse((item['freight_per_unit'] ?? 0).toString()) ?? 0.0;
+                  final rawLanded = item['landed_unit_cost'] != null
+                      ? double.tryParse(item['landed_unit_cost'].toString())
+                      : null;
+                  final landedUnitCost = (freightPerUnit > 0.004)
+                      ? (rawLanded ?? (unitCost + freightPerUnit))
+                      : null;
+                  final effectiveComparisonCost = landedUnitCost ?? unitCost;
                   final newPvp = item['new_selling_price'] != null
                       ? double.tryParse(item['new_selling_price'].toString())
                       : null;
@@ -874,8 +898,8 @@ class _SupplierDocumentDetailDialogState extends State<SupplierDocumentDetailDia
                       double.tryParse((item['subtotal'] ?? 0).toString()) ?? (qty * unitCost);
 
                   double? diffPct;
-                  if (prevCost != null && prevCost > 0 && unitCost > 0) {
-                    diffPct = ((unitCost - prevCost) / prevCost) * 100;
+                  if (prevCost != null && prevCost > 0 && effectiveComparisonCost > 0) {
+                    diffPct = ((effectiveComparisonCost - prevCost) / prevCost) * 100;
                   }
 
                   return Padding(
@@ -884,9 +908,41 @@ class _SupplierDocumentDetailDialogState extends State<SupplierDocumentDetailDia
                       children: [
                         Expanded(
                           flex: 4,
-                          child: Text(
-                            prodName,
-                            style: const TextStyle(fontWeight: FontWeight.w600, fontSize: 13),
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Text(
+                                prodName,
+                                style: const TextStyle(
+                                  fontWeight: FontWeight.w600,
+                                  fontSize: 13,
+                                ),
+                              ),
+                              if (landedUnitCost != null) ...[
+                                const SizedBox(height: 3),
+                                Container(
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 6,
+                                    vertical: 2,
+                                  ),
+                                  decoration: BoxDecoration(
+                                    color: const Color(0xFFFFFBEB),
+                                    borderRadius: BorderRadius.circular(5),
+                                    border: Border.all(
+                                      color: const Color(0xFFFCD34D),
+                                    ),
+                                  ),
+                                  child: Text(
+                                    '🚚 +\$${freightPerUnit.toCurrency()}/u → Costo Real: \$${landedUnitCost.toCurrency()}',
+                                    style: const TextStyle(
+                                      fontSize: 10.8,
+                                      fontWeight: FontWeight.w700,
+                                      color: Color(0xFF92400E),
+                                    ),
+                                  ),
+                                ),
+                              ],
+                            ],
                           ),
                         ),
                         Expanded(
@@ -900,7 +956,7 @@ class _SupplierDocumentDetailDialogState extends State<SupplierDocumentDetailDia
                         Expanded(
                           flex: 2,
                           child: Text(
-                            prevCost != null ? currency.format(prevCost) : '-',
+                            prevCost != null ? '\$${prevCost.toCurrency()}' : '-',
                             textAlign: TextAlign.right,
                             style: TextStyle(color: Colors.grey.shade600, fontSize: 12),
                           ),
@@ -911,7 +967,7 @@ class _SupplierDocumentDetailDialogState extends State<SupplierDocumentDetailDia
                             crossAxisAlignment: CrossAxisAlignment.end,
                             children: [
                               Text(
-                                currency.format(unitCost),
+                                '\$${unitCost.toCurrency()}',
                                 style: const TextStyle(
                                   fontWeight: FontWeight.bold,
                                   fontSize: 13,
@@ -934,7 +990,7 @@ class _SupplierDocumentDetailDialogState extends State<SupplierDocumentDetailDia
                         Expanded(
                           flex: 2,
                           child: Text(
-                            newPvp != null ? currency.format(newPvp) : 'Sin cambio',
+                            newPvp != null ? '\$${newPvp.toCurrency()}' : 'Sin cambio',
                             textAlign: TextAlign.right,
                             style: TextStyle(
                               fontSize: 12,
@@ -947,7 +1003,7 @@ class _SupplierDocumentDetailDialogState extends State<SupplierDocumentDetailDia
                         Expanded(
                           flex: 2,
                           child: Text(
-                            currency.format(subtotal),
+                            '\$${subtotal.toCurrency()}',
                             textAlign: TextAlign.right,
                             style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 13),
                           ),

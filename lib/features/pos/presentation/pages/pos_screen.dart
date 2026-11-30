@@ -4393,12 +4393,21 @@ class _PosScreenState extends State<PosScreen> {
                               ),
                             if (item.hasManualCostOverride)
                               _buildCartMicroChip(
-                                label: '✏️ Costo',
-                                bgColor: Colors.teal.shade50,
-                                borderColor: Colors.teal.shade200,
-                                textColor: Colors.teal.shade800,
-                                tooltip:
-                                    'Costo ajustado para esta venta: \$${item.effectiveCostPrice.toCurrency()}',
+                                label: item.hasAnySupplierFreight
+                                    ? '🚚 Costo c/flete'
+                                    : '✏️ Costo',
+                                bgColor: item.hasAnySupplierFreight
+                                    ? Colors.amber.shade50
+                                    : Colors.teal.shade50,
+                                borderColor: item.hasAnySupplierFreight
+                                    ? Colors.amber.shade300
+                                    : Colors.teal.shade200,
+                                textColor: item.hasAnySupplierFreight
+                                    ? Colors.amber.shade900
+                                    : Colors.teal.shade800,
+                                tooltip: item.hasAnySupplierFreight
+                                    ? 'Costo c/flete en esta venta: \$${item.effectiveCostPrice.toCurrency()} (incl. +\$${item.totalSupplierFreightPerUnit.toCurrency()}/u)'
+                                    : 'Costo ajustado para esta venta: \$${item.effectiveCostPrice.toCurrency()}',
                               ),
                             if (item.batchId != null)
                               _buildCartMicroChip(
@@ -5766,10 +5775,14 @@ class _PosScreenState extends State<PosScreen> {
   }) async {
     final posProvider = Provider.of<PosProvider>(context, listen: false);
     final catalogProvider = Provider.of<CatalogProvider>(context, listen: false);
+    CartItem dialogItem = item;
+    try {
+      dialogItem = posProvider.itemSnapshotWithoutGlobalFreight(item);
+    } catch (_) {}
     var followUpOpenHardwareCalc = false;
     final res = await PosRenameCartItemDialog.show(
       context,
-      item: item,
+      item: dialogItem,
       focusQuantityInitially: focusQuantityInitially,
       onOpenHardwareCalculator: () {
         followUpOpenHardwareCalc = true;
@@ -5822,10 +5835,13 @@ class _PosScreenState extends State<PosScreen> {
             res.barcodeChanged);
 
     // Si hay una rebaja temporal para esta venta (sin guardar el precio en BD), validar apply_discounts
+    final persistedSellingPriceInDb = res.updateCatalogInDb &&
+        res.sellingPriceChanged &&
+        !res.updateCatalogCostOnly;
     final hasTemporaryDiscountForThisSale = isCatalogItem &&
-        !res.updateCatalogInDb &&
+        !persistedSellingPriceInDb &&
         res.newUnitPrice != null &&
-        res.newUnitPrice! < (item.defaultCalculatedUnitPrice - 0.01);
+        res.newUnitPrice! < (dialogItem.defaultCalculatedUnitPrice - 0.01);
 
     if (hasTemporaryDiscountForThisSale) {
       final pinResult = await AdminPinDialog.verifyAndGetPin(
@@ -5859,12 +5875,19 @@ class _PosScreenState extends State<PosScreen> {
           updatedProduct = await catalogProvider.updateProductPriceFromPos(
             item.product.id,
             name: res.updateCatalogName ? res.customDescription : null,
-            sellingPrice: (res.updateCatalogInDb && res.sellingPriceChanged)
+            sellingPrice: (res.updateCatalogInDb &&
+                    res.sellingPriceChanged &&
+                    !res.updateCatalogCostOnly)
                 ? res.newUnitPrice
                 : null,
             costPrice: (res.updateCatalogInDb && res.costPriceChanged)
                 ? res.newCostPrice
                 : null,
+            baseCostPrice: res.catalogBaseCostPrice,
+            supplierFreightCost: res.catalogFreightCost,
+            supplierFreightMode: res.catalogFreightMode,
+            supplierFreightRawValue: res.catalogFreightRawValue,
+            clearFreightBreakdown: res.clearCatalogFreightBreakdown,
             ivaRate: res.updateIvaInDb ? res.newIvaRate : null,
             barcode: res.barcodeChanged ? res.newBarcode : null,
           );
@@ -5972,11 +5995,11 @@ class _PosScreenState extends State<PosScreen> {
       item,
       customDescription: res.customDescription,
       customDetails: res.customDetails,
-      newUnitPrice: (res.updateCatalogInDb && res.sellingPriceChanged)
-          ? null
-          : res.newUnitPrice,
+      newUnitPrice: persistedSellingPriceInDb ? null : res.newUnitPrice,
       clearManualUnitPrice: res.clearManualUnitPrice,
-      newCostPrice: (res.updateCatalogInDb && res.costPriceChanged)
+      newCostPrice: (res.updateCatalogInDb &&
+              res.costPriceChanged &&
+              updatedProduct?.trackBatches != true)
           ? null
           : res.newCostPrice,
       clearManualCostPrice: res.clearManualCostPrice,
@@ -5985,6 +6008,11 @@ class _PosScreenState extends State<PosScreen> {
       newQuantity: res.newQuantity,
       newIvaRate: isCatalogItem ? null : res.newIvaRate,
       updatedCatalogProduct: updatedProduct,
+      supplierFreightPerUnit: res.supplierFreightPerUnit,
+      supplierFreightInputMode: res.supplierFreightInputMode,
+      supplierFreightInputValue: res.supplierFreightInputValue,
+      supplierFreightPriceImpact: res.supplierFreightPriceImpact,
+      clearSupplierFreight: res.clearSupplierFreight,
     );
 
     if (shelfStockAdjustedOk) {

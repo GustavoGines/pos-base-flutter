@@ -1,6 +1,8 @@
+import 'dart:async' show unawaited;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:provider/provider.dart';
+import 'package:frontend_desktop/core/config/app_config.dart';
 import 'package:frontend_desktop/core/config/business_vertical_profile.dart';
 import 'package:frontend_desktop/core/presentation/widgets/app_modal_shell.dart';
 import 'package:frontend_desktop/core/providers/local_terminal_provider.dart';
@@ -19,6 +21,60 @@ import 'package:frontend_desktop/features/settings/presentation/providers/settin
 import 'package:frontend_desktop/features/suppliers/providers/supplier_provider.dart';
 import 'package:frontend_desktop/features/trash/providers/trash_provider.dart';
 
+/// Cierra únicamente la ruta modal asociada a [context] si continúa siendo
+/// la ruta superior activa y existe una pantalla base debajo (`canPop() == true`),
+/// impidiendo vaciar accidentalmente el stack raíz (ventana negra en Desktop).
+bool _popModalRouteSafely<T>(BuildContext context, [T? result]) {
+  if (!context.mounted) return false;
+  final route = ModalRoute.of(context);
+  final nav = Navigator.maybeOf(context);
+  if (nav == null) return false;
+  if (route != null) {
+    if (route.isCurrent && nav.canPop()) {
+      nav.pop<T>(result);
+      return true;
+    }
+    return false;
+  }
+  if (nav.canPop()) {
+    nav.pop<T>(result);
+    return true;
+  }
+  return false;
+}
+
+class _CapturedDemoProviders {
+  final SettingsProvider? settingsProv;
+  final LocalTerminalProvider? localTerminal;
+  final PosProvider? posProv;
+  final CatalogProvider? catalogProv;
+  final CashRegisterProvider? cashProv;
+  final CustomerProvider? customerProv;
+  final SupplierProvider? supplierProv;
+  final OfferProvider? offerProv;
+  final ExpenseCategoryProvider? expenseCatProv;
+  final InventoryAlertsProvider? alertsProv;
+  final ReportsProvider? reportsProv;
+  final SalesHistoryProvider? salesHistoryProv;
+  final TrashProvider? trashProv;
+
+  const _CapturedDemoProviders({
+    this.settingsProv,
+    this.localTerminal,
+    this.posProv,
+    this.catalogProv,
+    this.cashProv,
+    this.customerProv,
+    this.supplierProv,
+    this.offerProv,
+    this.expenseCatProv,
+    this.alertsProv,
+    this.reportsProv,
+    this.salesHistoryProv,
+    this.trashProv,
+  });
+}
+
 /// Coordina la carga y limpieza del Modo Exploración Demo y re-hidrata
 /// todos los providers en memoria para evitar datos obsoletos en pantalla.
 class DemoEnvironmentCoordinator {
@@ -32,81 +88,116 @@ class DemoEnvironmentCoordinator {
     }
   }
 
-  static Future<void> _hydrateAllProviders(
-    BuildContext context, {
+  static _CapturedDemoProviders _captureProviders(BuildContext context) {
+    return _CapturedDemoProviders(
+      settingsProv: _maybeRead<SettingsProvider>(context),
+      localTerminal: _maybeRead<LocalTerminalProvider>(context),
+      posProv: _maybeRead<PosProvider>(context),
+      catalogProv: _maybeRead<CatalogProvider>(context),
+      cashProv: _maybeRead<CashRegisterProvider>(context),
+      customerProv: _maybeRead<CustomerProvider>(context),
+      supplierProv: _maybeRead<SupplierProvider>(context),
+      offerProv: _maybeRead<OfferProvider>(context),
+      expenseCatProv: _maybeRead<ExpenseCategoryProvider>(context),
+      alertsProv: _maybeRead<InventoryAlertsProvider>(context),
+      reportsProv: _maybeRead<ReportsProvider>(context),
+      salesHistoryProv: _maybeRead<SalesHistoryProvider>(context),
+      trashProv: _maybeRead<TrashProvider>(context),
+    );
+  }
+
+  static Future<void> _hydrateCapturedProviders(
+    _CapturedDemoProviders p, {
     required bool isReset,
   }) async {
-    final localTerminal = _maybeRead<LocalTerminalProvider>(context);
-    final posProv = _maybeRead<PosProvider>(context);
-    final catalogProv = _maybeRead<CatalogProvider>(context);
-    final cashProv = _maybeRead<CashRegisterProvider>(context);
-    final customerProv = _maybeRead<CustomerProvider>(context);
-    final supplierProv = _maybeRead<SupplierProvider>(context);
-    final offerProv = _maybeRead<OfferProvider>(context);
-    final expenseCatProv = _maybeRead<ExpenseCategoryProvider>(context);
-    final alertsProv = _maybeRead<InventoryAlertsProvider>(context);
-    final reportsProv = _maybeRead<ReportsProvider>(context);
-    final salesHistoryProv = _maybeRead<SalesHistoryProvider>(context);
-    final trashProv = _maybeRead<TrashProvider>(context);
+    p.reportsProv?.clearCachedData();
+    p.salesHistoryProv?.clearCachedData();
+    p.trashProv?.clearCachedData();
 
-    reportsProv?.clearCachedData();
-    salesHistoryProv?.clearCachedData();
-    trashProv?.clearCachedData();
-
-    if (isReset && localTerminal != null) {
-      await localTerminal.clearDemoExplorationState();
+    if (isReset) {
+      p.cashProv?.clearCurrentShiftState();
     }
 
-    if (posProv != null) {
-      posProv.clearCart();
-      posProv.clearCheckoutDraft();
+    if (p.posProv != null) {
+      p.posProv!.clearCart();
+      p.posProv!.clearCheckoutDraft();
       if (isReset) {
-        posProv.clearRecall();
+        p.posProv!.clearRecall();
       }
-      await posProv.loadPaymentMethods().catchError((_) {});
     }
 
-    if (catalogProv != null) {
-      catalogProv.clearAllCatalogFilters(reload: false);
-      await catalogProv.loadMetadata(force: true).catchError((_) {});
-      await catalogProv.loadProducts().catchError((_) {});
-    }
+    p.catalogProv?.clearAllCatalogFilters(reload: false);
 
-    if (cashProv != null) {
-      await cashProv.loadRegisters().catchError((_) {});
-      await cashProv.checkCurrentShift().catchError((_) {});
-    }
+    final assignedRegId = p.settingsProv?.assignedRegisterId ?? 0;
 
     await Future.wait([
-      if (customerProv != null) customerProv.fetchCustomers().catchError((_) {}),
-      if (supplierProv != null) supplierProv.fetchSuppliers().catchError((_) {}),
-      if (offerProv != null) offerProv.loadActiveOffers().catchError((_) {}),
-      if (expenseCatProv != null) expenseCatProv.fetchCategories().catchError((_) {}),
-      if (alertsProv != null) alertsProv.fetchAlerts().catchError((_) {}),
+      if (isReset && p.localTerminal != null)
+        p.localTerminal!.clearDemoExplorationState().catchError((_) {}),
+      if (p.posProv != null)
+        p.posProv!.loadPaymentMethods().catchError((_) {}),
+      if (p.catalogProv != null)
+        () async {
+          await p.catalogProv!.loadMetadata(force: true).catchError((_) {});
+          await p.catalogProv!.loadProducts().catchError((_) {});
+        }(),
+      if (p.cashProv != null)
+        () async {
+          await p.cashProv!.loadRegisters().catchError((_) {});
+          await p.cashProv!
+              .checkCurrentShift(
+                registerId: assignedRegId > 0 ? assignedRegId : null,
+              )
+              .catchError((_) {});
+        }(),
+      if (p.customerProv != null)
+        p.customerProv!.fetchCustomers().catchError((_) {}),
+      if (p.supplierProv != null)
+        p.supplierProv!.fetchSuppliers().catchError((_) {}),
+      if (p.offerProv != null)
+        p.offerProv!.loadActiveOffers().catchError((_) {}),
+      if (p.expenseCatProv != null)
+        p.expenseCatProv!.fetchCategories().catchError((_) {}),
+      if (p.alertsProv != null) p.alertsProv!.fetchAlerts().catchError((_) {}),
     ]);
   }
 
-  static Future<bool> seedAndHydrate(BuildContext context) async {
+  static Future<bool> seedAndHydrate(
+    BuildContext context, {
+    GlobalKey<NavigatorState>? navigatorKey,
+    bool navigateHomeOnSuccess = false,
+  }) async {
+    final effectiveNavKey = navigatorKey ?? AppConfig.navigatorKey;
+    final nav = effectiveNavKey.currentState ??
+        Navigator.maybeOf(context, rootNavigator: true) ??
+        Navigator.maybeOf(context);
+    final captured = _captureProviders(context);
     final settingsProv = context.read<SettingsProvider>();
     final res = await settingsProv.seedDemoEnvironment();
-    if (!context.mounted) return res['success'] == true;
 
     if (res['success'] != true) {
-      SnackBarService.error(
-        context,
-        res['message']?.toString() ?? 'No se pudieron cargar los datos de ejemplo.',
-      );
+      if (context.mounted) {
+        SnackBarService.error(
+          context,
+          res['message']?.toString() ??
+              'No se pudieron cargar los datos de ejemplo.',
+        );
+      }
       return false;
     }
 
-    await _hydrateAllProviders(context, isReset: false);
-    if (!context.mounted) return true;
+    await _hydrateCapturedProviders(captured, isReset: false);
 
-    SnackBarService.success(
-      context,
-      res['message']?.toString() ??
-          'Datos de ejemplo cargados. ¡Ya podés explorar el sistema completo!',
-    );
+    final successMessage = res['message']?.toString() ??
+        'Datos de ejemplo cargados. ¡Ya podés explorar el sistema completo!';
+
+    if (context.mounted) {
+      SnackBarService.success(context, successMessage);
+    }
+
+    if (navigateHomeOnSuccess && nav != null) {
+      nav.pushNamedAndRemoveUntil('/home', (route) => false);
+    }
+
     return true;
   }
 
@@ -117,29 +208,39 @@ class DemoEnvironmentCoordinator {
     GlobalKey<NavigatorState>? navigatorKey,
     bool navigateHomeOnSuccess = true,
   }) async {
+    final effectiveNavKey = navigatorKey ?? AppConfig.navigatorKey;
+    final nav = effectiveNavKey.currentState ??
+        Navigator.maybeOf(context, rootNavigator: true) ??
+        Navigator.maybeOf(context);
+    final captured = _captureProviders(context);
     final settingsProv = context.read<SettingsProvider>();
+
     final res = await settingsProv.resetDemoEnvironment(
       adminPin: adminPin,
       confirmationText: confirmationText,
     );
 
-    if (res['success'] != true || !context.mounted) {
+    if (res['success'] != true) {
       return res;
     }
 
-    await _hydrateAllProviders(context, isReset: true);
-    if (!context.mounted) return res;
+    await _hydrateCapturedProviders(captured, isReset: true);
 
-    if (navigateHomeOnSuccess) {
-      final nav = navigatorKey?.currentState ?? Navigator.maybeOf(context);
-      nav?.pushNamedAndRemoveUntil('/pos', (route) => false);
+    final successMessage = res['message']?.toString() ??
+        'Datos de ejemplo eliminados. Tu negocio quedó limpio y listo para operar.';
+
+    if (context.mounted) {
+      // `SnackBarService` inserta un `OverlayEntry` en el `Overlay` del `Navigator` raíz,
+      // por lo que permanece visible al reemplazar las rutas debajo hacia `/home`.
+      SnackBarService.success(context, successMessage);
     }
 
-    SnackBarService.success(
-      context,
-      res['message']?.toString() ??
-          'Datos de ejemplo eliminados. Tu negocio quedó limpio y listo para operar.',
-    );
+    if (navigateHomeOnSuccess && nav != null) {
+      // Reemplazo atómico de toda la pila (incluyendo el modal abierto) hacia `/home`,
+      // que al detectar `currentShift == null` monta limpiamente Apertura de Caja.
+      nav.pushNamedAndRemoveUntil('/home', (route) => false);
+    }
+
     return res;
   }
 
@@ -148,17 +249,18 @@ class DemoEnvironmentCoordinator {
     required String adminPin,
     required String confirmationText,
   }) async {
+    final captured = _captureProviders(context);
     final settingsProv = context.read<SettingsProvider>();
     final res = await settingsProv.prepareCleanTrialEnvironment(
       adminPin: adminPin,
       confirmationText: confirmationText,
     );
 
-    if (res['success'] != true || !context.mounted) {
+    if (res['success'] != true) {
       return res;
     }
 
-    await _hydrateAllProviders(context, isReset: true);
+    await _hydrateCapturedProviders(captured, isReset: true);
     if (!context.mounted) return res;
 
     SnackBarService.success(
@@ -170,31 +272,52 @@ class DemoEnvironmentCoordinator {
   }
 }
 
+enum _OnboardingAction { none, seeding, startingClean }
+
 /// Invitación inicial mostrada a administradores cuando abren una licencia en
 /// período de prueba (15/30+ días) con catálogo y ventas completamente vacíos.
 class DemoOnboardingDialog extends StatefulWidget {
+  static bool _isDialogCurrentlyOpen = false;
+
+  /// Indica si ya existe una instancia del diálogo abierta para impedir modales duplicados apilados.
+  static bool get isCurrentlyOpen => _isDialogCurrentlyOpen;
+
   final BusinessVerticalProfile verticalProfile;
   final int? trialDays;
+  final GlobalKey<NavigatorState>? navigatorKey;
+  final bool navigateHomeOnSeed;
 
   const DemoOnboardingDialog({
     super.key,
     required this.verticalProfile,
     this.trialDays,
+    this.navigatorKey,
+    this.navigateHomeOnSeed = false,
   });
 
   static Future<void> show(
     BuildContext context, {
     required BusinessVerticalProfile verticalProfile,
     int? trialDays,
-  }) {
-    return showDialog<void>(
-      context: context,
-      barrierDismissible: false,
-      builder: (_) => DemoOnboardingDialog(
-        verticalProfile: verticalProfile,
-        trialDays: trialDays,
-      ),
-    );
+    GlobalKey<NavigatorState>? navigatorKey,
+    bool navigateHomeOnSeed = false,
+  }) async {
+    if (_isDialogCurrentlyOpen || !context.mounted) return;
+    _isDialogCurrentlyOpen = true;
+    try {
+      await showDialog<void>(
+        context: context,
+        barrierDismissible: false,
+        builder: (_) => DemoOnboardingDialog(
+          verticalProfile: verticalProfile,
+          trialDays: trialDays,
+          navigatorKey: navigatorKey,
+          navigateHomeOnSeed: navigateHomeOnSeed,
+        ),
+      );
+    } finally {
+      _isDialogCurrentlyOpen = false;
+    }
   }
 
   @override
@@ -202,24 +325,42 @@ class DemoOnboardingDialog extends StatefulWidget {
 }
 
 class _DemoOnboardingDialogState extends State<DemoOnboardingDialog> {
-  bool _isBusy = false;
+  _OnboardingAction _activeAction = _OnboardingAction.none;
   String? _errorMessage;
+
+  bool get _isSeeding => _activeAction == _OnboardingAction.seeding;
+  bool get _isStartingClean => _activeAction == _OnboardingAction.startingClean;
+  bool get _isBusy => _activeAction != _OnboardingAction.none;
 
   Future<void> _handleSeedDemo() async {
     if (_isBusy) return;
     setState(() {
-      _isBusy = true;
+      _activeAction = _OnboardingAction.seeding;
       _errorMessage = null;
     });
 
-    final ok = await DemoEnvironmentCoordinator.seedAndHydrate(context);
+    bool ok = false;
+    try {
+      ok = await DemoEnvironmentCoordinator.seedAndHydrate(
+        context,
+        navigatorKey: widget.navigatorKey,
+        navigateHomeOnSuccess: widget.navigateHomeOnSeed,
+      );
+    } catch (_) {
+      ok = false;
+    }
     if (!mounted) return;
 
     if (ok) {
-      Navigator.of(context).pop();
+      if (!widget.navigateHomeOnSeed) {
+        final popped = _popModalRouteSafely(context);
+        if (!popped && mounted) {
+          setState(() => _activeAction = _OnboardingAction.none);
+        }
+      }
     } else {
       setState(() {
-        _isBusy = false;
+        _activeAction = _OnboardingAction.none;
         _errorMessage =
             'No se pudo inicializar el entorno de exploración. Podés reintentar o empezar en limpio.';
       });
@@ -229,13 +370,34 @@ class _DemoOnboardingDialogState extends State<DemoOnboardingDialog> {
   Future<void> _handleStartClean() async {
     if (_isBusy) return;
     setState(() {
-      _isBusy = true;
+      _activeAction = _OnboardingAction.startingClean;
       _errorMessage = null;
     });
 
-    await context.read<SettingsProvider>().dismissDemoOnboarding();
+    try {
+      await context.read<SettingsProvider>().dismissDemoOnboarding();
+    } catch (_) {}
     if (!mounted) return;
-    Navigator.of(context).pop();
+    final popped = _popModalRouteSafely(context);
+    if (!popped && mounted) {
+      setState(() => _activeAction = _OnboardingAction.none);
+    }
+  }
+
+  /// Cierre instantáneo sin bloqueo ni spinner para la `X` y `"Omitir por ahora"`.
+  /// Si aún no estaba marcado como omitido, notifica al backend en segundo plano.
+  void _handleQuickDismiss() {
+    if (_isBusy) return;
+    final settingsProv =
+        DemoEnvironmentCoordinator._maybeRead<SettingsProvider>(context);
+    if (settingsProv != null && !settingsProv.safeIsDemoOnboardingDismissed) {
+      unawaited(
+        settingsProv
+            .dismissDemoOnboarding()
+            .catchError((_) => <String, dynamic>{}),
+      );
+    }
+    _popModalRouteSafely(context);
   }
 
   int? _resolveEffectiveTrialDays(BuildContext context) {
@@ -265,7 +427,7 @@ class _DemoOnboardingDialogState extends State<DemoOnboardingDialog> {
       accent: AppModalAccent.indigo,
       maxWidth: 640,
       showCloseButton: !_isBusy,
-      onClose: _isBusy ? null : _handleStartClean,
+      onClose: _isBusy ? null : _handleQuickDismiss,
       body: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         mainAxisSize: MainAxisSize.min,
@@ -287,7 +449,7 @@ class _DemoOnboardingDialogState extends State<DemoOnboardingDialog> {
             subtitle:
                 'Carga catálogo acorde a ${profile.shortLabel}, proveedores, clientes, lotes/presupuestos, historial de los últimos días y 1 turno listo para cobrar. Cuando quieras empezar en limpio lo reiniciás con 1 clic.',
             badgeText: 'Recomendado para evaluar',
-            isLoading: _isBusy,
+            isLoading: _isSeeding,
             onTap: _isBusy ? null : _handleSeedDemo,
           ),
           const SizedBox(height: 10),
@@ -298,6 +460,7 @@ class _DemoOnboardingDialogState extends State<DemoOnboardingDialog> {
             title: 'Empezar a cargar mi negocio real',
             subtitle:
                 'Mantiene la base completamente vacía para que cargues tus productos, clientes y stock reales desde el primer día. Mientras no cargues datos, podrás activar los de ejemplo desde Configuración > Suscripción.',
+            isLoading: _isStartingClean,
             onTap: _isBusy ? null : _handleStartClean,
           ),
           if (_errorMessage != null) ...[
@@ -328,7 +491,8 @@ class _DemoOnboardingDialogState extends State<DemoOnboardingDialog> {
       ),
       footerActions: [
         TextButton(
-          onPressed: _isBusy ? null : _handleStartClean,
+          key: const Key('demo_onboarding_skip_btn'),
+          onPressed: _isBusy ? null : _handleQuickDismiss,
           child: const Text('Omitir por ahora'),
         ),
       ],
@@ -633,7 +797,15 @@ class _DemoResetConfirmDialogState extends State<DemoResetConfirmDialog> {
 
     if (!mounted) return;
     if (res['success'] == true) {
-      Navigator.of(context).pop(true);
+      // Si `navigateHomeOnSuccess == true`, `resetAndHydrateResult` ya ejecutó
+      // `pushNamedAndRemoveUntil('/home', (r) => false)` cerrando este modal.
+      // NO ejecutar un segundo `pop()` que sacaría la ruta `/home` dejando pantalla negra.
+      if (!widget.navigateHomeOnSuccess) {
+        final popped = _popModalRouteSafely(context, true);
+        if (!popped && mounted) {
+          setState(() => _isSubmitting = false);
+        }
+      }
     } else {
       setState(() {
         _isSubmitting = false;
@@ -659,6 +831,7 @@ class _DemoResetConfirmDialogState extends State<DemoResetConfirmDialog> {
       accent: AppModalAccent.amber,
       maxWidth: 600,
       showCloseButton: !_isSubmitting,
+      onClose: _isSubmitting ? null : () => _popModalRouteSafely(context, false),
       body: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         mainAxisSize: MainAxisSize.min,
@@ -821,7 +994,8 @@ class _DemoResetConfirmDialogState extends State<DemoResetConfirmDialog> {
       ),
       footerActions: [
         TextButton(
-          onPressed: _isSubmitting ? null : () => Navigator.of(context).pop(false),
+          onPressed:
+              _isSubmitting ? null : () => _popModalRouteSafely(context, false),
           child: const Text('Cancelar'),
         ),
         ElevatedButton.icon(
@@ -978,7 +1152,10 @@ class _DemoPrepareCleanTrialDialogState
 
     if (!mounted) return;
     if (res['success'] == true) {
-      Navigator.of(context).pop(true);
+      final popped = _popModalRouteSafely(context, true);
+      if (!popped && mounted) {
+        setState(() => _isSubmitting = false);
+      }
     } else {
       setState(() {
         _isSubmitting = false;
@@ -1006,6 +1183,7 @@ class _DemoPrepareCleanTrialDialogState
       accent: AppModalAccent.indigo,
       maxWidth: 600,
       showCloseButton: !_isSubmitting,
+      onClose: _isSubmitting ? null : () => _popModalRouteSafely(context, false),
       body: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         mainAxisSize: MainAxisSize.min,
@@ -1139,7 +1317,7 @@ class _DemoPrepareCleanTrialDialogState
       footerActions: [
         TextButton(
           onPressed:
-              _isSubmitting ? null : () => Navigator.of(context).pop(false),
+              _isSubmitting ? null : () => _popModalRouteSafely(context, false),
           child: const Text('Cancelar'),
         ),
         ElevatedButton.icon(

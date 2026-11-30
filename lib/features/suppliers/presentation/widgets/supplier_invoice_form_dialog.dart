@@ -24,6 +24,8 @@ import '../../../catalog/domain/entities/rubro.dart';
 import '../../../catalog/presentation/widgets/supplier_quick_grid_dialog.dart';
 import 'supplier_purchase_assistant_panel.dart';
 import '../../../cash_movements/presentation/widgets/movement_form_dialog.dart';
+import '../../../cash_movements/providers/cash_movement_provider.dart';
+import '../../../cash_register/presentation/providers/cash_register_provider.dart';
 import '../../../../core/constants/app_permissions.dart';
 import '../../../auth/presentation/widgets/admin_pin_dialog.dart';
 import '../../../settings/presentation/providers/settings_provider.dart';
@@ -186,6 +188,7 @@ class _SupplierInvoiceFormDialogState extends State<SupplierInvoiceFormDialog> {
   final _descriptionController = TextEditingController(text: 'Mercadería');
   final _editReasonController = TextEditingController();
   final _freightCtrl = TextEditingController();
+  final _externalFreightCtrl = TextEditingController();
   final _taxCtrl = TextEditingController();
   final _discountCtrl = TextEditingController();
 
@@ -230,6 +233,14 @@ class _SupplierInvoiceFormDialogState extends State<SupplierInvoiceFormDialog> {
 
   double _taxAmount = 0.0;
   double _freightAmount = 0.0;
+  bool _prorateFreight = false;
+  String _freightProrationMode = 'by_subtotal'; // 'by_subtotal' | 'by_quantity'
+  double _externalFreightAmount = 0.0;
+  bool _showExternalFreightField = false;
+  bool _registerExternalFreightInCash = false;
+  String _externalFreightPaymentMode = 'cash_register'; // 'cash_register' | 'transfer' | 'owner_funds'
+  bool _externalFreightShiftClosed = false;
+  bool _hadInitialActiveCashRegisterFreight = false;
   double _discountAmount = 0.0;
 
   String? _attachmentUrl;
@@ -267,9 +278,43 @@ class _SupplierInvoiceFormDialogState extends State<SupplierInvoiceFormDialog> {
       }
       _taxAmount = double.tryParse((inv['tax_amount'] ?? 0).toString()) ?? 0.0;
       _freightAmount = double.tryParse((inv['freight_amount'] ?? 0).toString()) ?? 0.0;
+      _prorateFreight = inv['prorate_freight'] == true ||
+          inv['prorate_freight'] == 1 ||
+          inv['prorate_freight']?.toString().toLowerCase() == 'true';
+      _freightProrationMode =
+          inv['freight_proration_mode']?.toString() == 'by_quantity'
+              ? 'by_quantity'
+              : 'by_subtotal';
+      _externalFreightAmount =
+          double.tryParse((inv['external_freight_amount'] ?? 0).toString()) ??
+              0.0;
+      _showExternalFreightField = _externalFreightAmount > 0.004;
+      final rawPaidFlag = inv['external_freight_paid_in_cash'];
+      _registerExternalFreightInCash = rawPaidFlag == true ||
+          rawPaidFlag == 1 ||
+          rawPaidFlag?.toString().toLowerCase() == 'true' ||
+          (rawPaidFlag == null &&
+              inv['external_freight_cash_movement_id'] != null);
+      final rawExtMethod =
+          inv['external_freight_payment_method']?.toString().toLowerCase();
+      final rawExtFunding =
+          inv['external_freight_funding_source']?.toString().toLowerCase();
+      if (rawExtMethod == 'transfer') {
+        _externalFreightPaymentMode = 'transfer';
+      } else if (rawExtFunding == 'owner_funds') {
+        _externalFreightPaymentMode = 'owner_funds';
+      } else {
+        _externalFreightPaymentMode = 'cash_register';
+      }
+      _externalFreightShiftClosed = inv['external_freight_shift_closed'] == true ||
+          inv['external_freight_shift_closed'] == 1;
+      _hadInitialActiveCashRegisterFreight = _registerExternalFreightInCash &&
+          _externalFreightPaymentMode == 'cash_register';
       _discountAmount = double.tryParse((inv['discount_amount'] ?? 0).toString()) ?? 0.0;
 
       _freightCtrl.text = _freightAmount > 0 ? _freightAmount.toArsInput() : '';
+      _externalFreightCtrl.text =
+          _externalFreightAmount > 0 ? _externalFreightAmount.toArsInput() : '';
       _taxCtrl.text = _taxAmount > 0 ? _taxAmount.toArsInput() : '';
       _discountCtrl.text = _discountAmount > 0 ? _discountAmount.toArsInput() : '';
       _attachmentUrl = inv['receipt_file_url']?.toString();
@@ -421,6 +466,16 @@ class _SupplierInvoiceFormDialogState extends State<SupplierInvoiceFormDialog> {
                 : null,
           ),
         );
+      }
+      if (_prorateFreight || _externalFreightAmount > 0.004) {
+        for (final it in _items) {
+          final landed = _landedUnitCostForItem(it);
+          if (landed > 0 && it.manualPrice > 0) {
+            final effMargin = ((it.manualPrice - landed) / landed) * 100.0;
+            it.marginCtrl.text =
+                effMargin > 0 ? effMargin.toCleanMargin() : '';
+          }
+        }
       }
     }
   }
@@ -703,6 +758,7 @@ class _SupplierInvoiceFormDialogState extends State<SupplierInvoiceFormDialog> {
     _descriptionController.dispose();
     _editReasonController.dispose();
     _freightCtrl.dispose();
+    _externalFreightCtrl.dispose();
     _taxCtrl.dispose();
     _discountCtrl.dispose();
     _pointOfSaleCtrl.dispose();
@@ -914,11 +970,18 @@ class _SupplierInvoiceFormDialogState extends State<SupplierInvoiceFormDialog> {
                   ? item.quantity.toStringAsFixed(3)
                   : item.quantity.toInt().toString();
         }
+        if (_totalFreightPoolForProration > 0.004) {
+          _recalculateItemsForFreightProration();
+        }
         _autoRecalculateFiscalIfNeeded();
       });
     } else {
-      final effectiveCost =
-          product.costPrice > 0 ? product.costPrice : (suggestedUnitCost ?? 0.0);
+      final catalogPureCost = product.hasSupplierFreightBreakdown
+          ? (product.baseCostPrice ?? product.costPrice)
+          : product.costPrice;
+      final effectiveCost = (suggestedUnitCost != null && suggestedUnitCost > 0)
+          ? suggestedUnitCost
+          : (catalogPureCost > 0 ? catalogPureCost : 0.0);
       final qtyToUse =
           (initialUnitQuantity != null && initialUnitQuantity > 0)
               ? initialUnitQuantity
@@ -941,6 +1004,9 @@ class _SupplierInvoiceFormDialogState extends State<SupplierInvoiceFormDialog> {
       }
       setState(() {
         _items.insert(0, newItem);
+        if (_totalFreightPoolForProration > 0.004) {
+          _recalculateItemsForFreightProration();
+        }
         _autoRecalculateFiscalIfNeeded();
       });
     }
@@ -964,8 +1030,86 @@ class _SupplierInvoiceFormDialogState extends State<SupplierInvoiceFormDialog> {
         autoDefaultExpiry: false,
       )..showLotFields = true;
       _items.insert(index + 1, newItem);
+      if (_totalFreightPoolForProration > 0.004) {
+        _recalculateItemsForFreightProration();
+      }
       _autoRecalculateFiscalIfNeeded();
     });
+  }
+
+  double get _totalFreightPoolForProration {
+    if (_type == 'credit_note') return 0.0;
+    final invoicePart =
+        (_prorateFreight && _freightAmount > 0) ? _freightAmount : 0.0;
+    final externalPart =
+        _externalFreightAmount > 0 ? _externalFreightAmount : 0.0;
+    return double.parse((invoicePart + externalPart).toStringAsFixed(2));
+  }
+
+  double _freightPerUnitForItem(_InvoiceItemModel targetItem) {
+    final pool = _totalFreightPoolForProration;
+    if (pool <= 0.004 || _items.isEmpty || targetItem.quantity <= 0) {
+      return 0.0;
+    }
+
+    double sumQty = 0.0;
+    double sumSubtotal = 0.0;
+    for (final it in _items) {
+      if (it.quantity <= 0) continue;
+      final sub = it.newCost > 0
+          ? double.parse((it.quantity * it.newCost).toStringAsFixed(2))
+          : 0.0;
+      sumQty += it.quantity;
+      sumSubtotal += sub;
+    }
+
+    final effectiveMode =
+        (_freightProrationMode == 'by_quantity' || sumSubtotal <= 0.004)
+            ? 'by_quantity'
+            : 'by_subtotal';
+    if (effectiveMode == 'by_quantity' && sumQty <= 0.0001) {
+      return 0.0;
+    }
+
+    final lineSub = targetItem.newCost > 0
+        ? double.parse(
+            (targetItem.quantity * targetItem.newCost).toStringAsFixed(2))
+        : 0.0;
+    final weight = effectiveMode == 'by_quantity'
+        ? (targetItem.quantity / sumQty)
+        : (lineSub / sumSubtotal);
+    final lineFreight = pool * weight;
+    return double.parse((lineFreight / targetItem.quantity).toStringAsFixed(2));
+  }
+
+  double _landedUnitCostForItem(_InvoiceItemModel item) {
+    if (item.newCost <= 0) return 0.0;
+    final freightPerUnit = _freightPerUnitForItem(item);
+    return double.parse((item.newCost + freightPerUnit).toStringAsFixed(2));
+  }
+
+  void _recalculateItemsForFreightProration({bool forcePriceRecalc = true}) {
+    for (final item in _items) {
+      if (item.newCost <= 0) continue;
+      final landed = _landedUnitCostForItem(item);
+      final margin =
+          double.tryParse(item.marginCtrl.text.replaceAll(',', '.').trim());
+      if (forcePriceRecalc &&
+          margin != null &&
+          margin > 0 &&
+          (!_isEditing || item.updatePrice)) {
+        final calcPvp =
+            double.parse((landed * (1 + (margin / 100))).toStringAsFixed(2));
+        item.manualPrice = calcPvp;
+        item.pvpCtrl.text = calcPvp.toArsInput();
+        if (!_isEditing) {
+          item.updatePrice = true;
+        }
+      } else if (landed > 0 && item.manualPrice > 0) {
+        final effMargin = ((item.manualPrice - landed) / landed) * 100.0;
+        item.marginCtrl.text = effMargin.toCleanMargin();
+      }
+    }
   }
 
   void _handleCostChange(_InvoiceItemModel item, String val) {
@@ -977,25 +1121,29 @@ class _SupplierInvoiceFormDialogState extends State<SupplierInvoiceFormDialog> {
     setState(() {
       item.newCost = parsed;
       item.priceAnchor = parsed > 0 ? 'cost' : 'selling';
+      final anchorCost = _landedUnitCostForItem(item);
       final margin = double.tryParse(item.marginCtrl.text.replaceAll(',', '.').trim());
-      if (parsed > 0 && margin != null && margin > 0) {
-        final calcPvp = double.parse((parsed * (1 + (margin / 100))).toStringAsFixed(2));
+      if (anchorCost > 0 && margin != null && margin > 0) {
+        final calcPvp = double.parse((anchorCost * (1 + (margin / 100))).toStringAsFixed(2));
         item.manualPrice = calcPvp;
         item.pvpCtrl.text = calcPvp.toArsInput();
         item.updatePrice = true;
-      } else if (item.newCost > item.product.costPrice &&
+      } else if (anchorCost > item.product.costPrice &&
           item.product.costPrice > 0 &&
           item.product.sellingPrice > item.product.costPrice) {
         final histMargin =
             (item.product.sellingPrice - item.product.costPrice) / item.product.costPrice;
-        item.suggestedPrice = double.parse((item.newCost * (1 + histMargin)).toStringAsFixed(2));
+        item.suggestedPrice = double.parse((anchorCost * (1 + histMargin)).toStringAsFixed(2));
         item.manualPrice = item.suggestedPrice!;
         item.pvpCtrl.text = item.manualPrice.toArsInput();
         item.marginCtrl.text = (histMargin * 100).toCleanMargin();
         item.updatePrice = true;
-      } else if (parsed > 0 && item.manualPrice > 0) {
-        final effMargin = ((item.manualPrice - parsed) / parsed) * 100;
+      } else if (anchorCost > 0 && item.manualPrice > 0) {
+        final effMargin = ((item.manualPrice - anchorCost) / anchorCost) * 100;
         item.marginCtrl.text = effMargin.toCleanMargin();
+      }
+      if (_totalFreightPoolForProration > 0.004) {
+        _recalculateItemsForFreightProration();
       }
       _autoRecalculateFiscalIfNeeded();
     });
@@ -1022,7 +1170,8 @@ class _SupplierInvoiceFormDialogState extends State<SupplierInvoiceFormDialog> {
         item.newCost = double.parse(calcCost.toStringAsFixed(2));
         _syncCostFieldFromUnitCost(item);
       } else if (item.newCost > 0) {
-        final calcPvp = item.newCost * (1 + (margin / 100));
+        final anchorCost = _landedUnitCostForItem(item);
+        final calcPvp = anchorCost * (1 + (margin / 100));
         item.manualPrice = double.parse(calcPvp.toStringAsFixed(2));
         item.pvpCtrl.text = item.manualPrice.toArsInput();
         item.updatePrice = true;
@@ -1049,7 +1198,8 @@ class _SupplierInvoiceFormDialogState extends State<SupplierInvoiceFormDialog> {
         // Regla Costo como Ancla: si el producto ya tiene costo, editar el PVP
         // solo recalcula la utilidad (%) y mantiene el costo firme como ancla.
         item.priceAnchor = 'cost';
-        final effMargin = ((pvp - item.newCost) / item.newCost) * 100;
+        final anchorCost = _landedUnitCostForItem(item);
+        final effMargin = ((pvp - anchorCost) / anchorCost) * 100;
         item.marginCtrl.text = effMargin.toCleanMargin();
       } else {
         item.priceAnchor = 'selling';
@@ -1731,6 +1881,28 @@ class _SupplierInvoiceFormDialogState extends State<SupplierInvoiceFormDialog> {
       }
     }
 
+    if (_type != 'credit_note' &&
+        _externalFreightAmount > 0.004 &&
+        _registerExternalFreightInCash &&
+        _externalFreightPaymentMode == 'cash_register' &&
+        !(_isEditing &&
+            (_externalFreightShiftClosed ||
+                _hadInitialActiveCashRegisterFreight))) {
+      CashRegisterProvider? cashRegProvCheck;
+      try {
+        cashRegProvCheck = context.read<CashRegisterProvider?>();
+      } catch (_) {}
+      final hasOpenShiftCheck = cashRegProvCheck?.currentShift != null &&
+          cashRegProvCheck!.currentShift!.isOpen;
+      if (cashRegProvCheck != null && !hasOpenShiftCheck) {
+        SnackBarService.warning(
+          context,
+          'No hay un turno de caja abierto para descontar desde Efectivo Caja. Abrí un turno o elegí Transferencia / Fondos Propios.',
+        );
+        return;
+      }
+    }
+
     final permissionKey = _isEditing
         ? AppPermissions.manageSupplierInvoices
         : AppPermissions.createSupplierInvoice;
@@ -1761,12 +1933,47 @@ class _SupplierInvoiceFormDialogState extends State<SupplierInvoiceFormDialog> {
           };
         }).toList();
 
+        CashRegisterProvider? cashRegProv;
+        try {
+          cashRegProv = context.read<CashRegisterProvider?>();
+        } catch (_) {}
+        final openShift = (cashRegProv?.currentShift != null &&
+                cashRegProv!.currentShift!.isOpen)
+            ? cashRegProv.currentShift
+            : null;
+        final bool sendExternalFreightPayment = _type != 'credit_note' &&
+            _externalFreightAmount > 0.004 &&
+            _registerExternalFreightInCash;
+        final String extMethod =
+            _externalFreightPaymentMode == 'transfer' ? 'transfer' : 'cash';
+        final String extFunding =
+            _externalFreightPaymentMode == 'cash_register'
+                ? 'cash_register'
+                : 'owner_funds';
+        final bool preserveOriginalFreightShift = _isEditing &&
+            _hadInitialActiveCashRegisterFreight &&
+            _externalFreightPaymentMode == 'cash_register';
+
         final data = <String, dynamic>{
           'type': _type,
           'status': 'pending',
           'amount': _totalAmount,
           'tax_amount': _taxAmount,
           'freight_amount': _freightAmount,
+          'prorate_freight': _type != 'credit_note' && _prorateFreight,
+          'freight_proration_mode': _freightProrationMode,
+          'external_freight_amount':
+              _type != 'credit_note' ? _externalFreightAmount : 0.0,
+          'register_external_freight_payment': sendExternalFreightPayment,
+          if (sendExternalFreightPayment) ...{
+            'external_freight_payment_method': extMethod,
+            'external_freight_funding_source': extFunding,
+            if (!preserveOriginalFreightShift && openShift?.id != null)
+              'external_freight_cash_shift_id': openShift!.id,
+            if (!preserveOriginalFreightShift &&
+                cashRegProv?.activeRegisterId != null)
+              'external_freight_cash_register_id': cashRegProv!.activeRegisterId,
+          },
           'discount_amount': _discountAmount,
           'issue_date': _issueDate?.toIso8601String(),
           'due_date': _dueDate?.toIso8601String().split('T')[0],
@@ -1827,6 +2034,14 @@ class _SupplierInvoiceFormDialogState extends State<SupplierInvoiceFormDialog> {
           try {
             unawaited(context.read<InventoryAlertsProvider>().fetchAlerts());
           } catch (_) {}
+          try {
+            unawaited(context
+                .read<CashMovementProvider?>()
+                ?.fetchMovements(refresh: true));
+          } catch (_) {}
+          if (cashRegProv != null) {
+            unawaited(cashRegProv.checkCurrentShiftSilently());
+          }
           if (mounted) {
             Navigator.of(context).pop(true);
             ScaffoldMessenger.of(context).showSnackBar(
@@ -1847,14 +2062,30 @@ class _SupplierInvoiceFormDialogState extends State<SupplierInvoiceFormDialog> {
             try {
               unawaited(context.read<InventoryAlertsProvider>().fetchAlerts());
             } catch (_) {}
+            if (sendExternalFreightPayment) {
+              try {
+                unawaited(context
+                    .read<CashMovementProvider?>()
+                    ?.fetchMovements(refresh: true));
+              } catch (_) {}
+              if (cashRegProv != null) {
+                unawaited(cashRegProv.checkCurrentShiftSilently());
+              }
+            }
+
+            if (!mounted) return;
             Navigator.of(context).pop(true);
             ScaffoldMessenger.of(context).showSnackBar(
-              const SnackBar(
-                content: Text('Factura registrada correctamente. Stock y Costos actualizados.'),
+              SnackBar(
+                content: Text(
+                  _type == 'delivery_note'
+                      ? 'Remito registrado correctamente. Stock y Costos actualizados.'
+                      : 'Comprobante registrado correctamente. Stock y Costos actualizados.',
+                ),
               ),
             );
 
-            if (_payNow && _type == 'invoice') {
+            if (_payNow && (_type == 'invoice' || _type == 'delivery_note')) {
               final supplier =
                   provider.suppliers.firstWhere((s) => s.id == widget.supplierId);
               final newBalance = supplier.balance;
@@ -2718,10 +2949,12 @@ class _SupplierInvoiceFormDialogState extends State<SupplierInvoiceFormDialog> {
                                   SizedBox(
                                     width: fieldWidth,
                                     child: TextFormField(
+                                      key: const ValueKey(
+                                          'supplier_invoice_freight_input'),
                                       controller: _freightCtrl,
                                       style: const TextStyle(fontSize: 13),
                                       decoration: const InputDecoration(
-                                        labelText: 'Flete (\$)',
+                                        labelText: 'Flete en Factura (\$)',
                                         isDense: true,
                                         contentPadding: EdgeInsets.symmetric(horizontal: 8, vertical: 8),
                                       ),
@@ -2730,6 +2963,10 @@ class _SupplierInvoiceFormDialogState extends State<SupplierInvoiceFormDialog> {
                                       onChanged: (v) {
                                         setState(() {
                                           _freightAmount = ArsThousandsInputFormatter.parse(v);
+                                          if (_freightAmount <= 0.004 && _prorateFreight) {
+                                            _prorateFreight = false;
+                                          }
+                                          _recalculateItemsForFreightProration();
                                           _autoRecalculateFiscalIfNeeded();
                                         });
                                       },
@@ -2779,6 +3016,529 @@ class _SupplierInvoiceFormDialogState extends State<SupplierInvoiceFormDialog> {
                               );
                             },
                           ),
+                          if (_type != 'credit_note') ...[
+                            const SizedBox(height: 6),
+                            if (_freightAmount <= 0.004 &&
+                                !_showExternalFreightField &&
+                                _externalFreightAmount <= 0.004)
+                              Align(
+                                alignment: Alignment.centerLeft,
+                                child: OutlinedButton.icon(
+                                  key: const ValueKey(
+                                      'supplier_invoice_external_freight_toggle'),
+                                  onPressed: () {
+                                    bool hasOpenShift = false;
+                                    try {
+                                      final cr =
+                                          context.read<CashRegisterProvider?>();
+                                      hasOpenShift = cr?.currentShift != null &&
+                                          cr!.currentShift!.isOpen;
+                                    } catch (_) {}
+                                    setState(() {
+                                      _showExternalFreightField = true;
+                                      _externalFreightPaymentMode = hasOpenShift
+                                          ? 'cash_register'
+                                          : 'owner_funds';
+                                    });
+                                  },
+                                  icon: const Icon(
+                                    Icons.local_shipping_outlined,
+                                    size: 15,
+                                  ),
+                                  label: const Text(
+                                    '+ Sumar transporte / expreso aparte',
+                                    style: TextStyle(
+                                      fontSize: 11.5,
+                                      fontWeight: FontWeight.w700,
+                                    ),
+                                  ),
+                                  style: OutlinedButton.styleFrom(
+                                    foregroundColor: const Color(0xFF1D4ED8),
+                                    backgroundColor: Colors.white,
+                                    side: const BorderSide(
+                                      color: Color(0xFF93C5FD),
+                                    ),
+                                    padding: const EdgeInsets.symmetric(
+                                      horizontal: 10,
+                                      vertical: 6,
+                                    ),
+                                    visualDensity: VisualDensity.compact,
+                                    tapTargetSize:
+                                        MaterialTapTargetSize.shrinkWrap,
+                                    shape: RoundedRectangleBorder(
+                                      borderRadius: BorderRadius.circular(8),
+                                    ),
+                                  ).copyWith(
+                                    overlayColor: WidgetStateProperty.resolveWith(
+                                      (states) => states
+                                              .contains(WidgetState.hovered)
+                                          ? const Color(0xFFDBEAFE)
+                                          : null,
+                                    ),
+                                  ),
+                                ),
+                              )
+                            else
+                              Material(
+                                key: const ValueKey(
+                                    'supplier_invoice_freight_proration_box'),
+                                color: _totalFreightPoolForProration > 0.004
+                                    ? const Color(0xFFFFFBEB)
+                                    : const Color(0xFFF8FAFC),
+                                shape: RoundedRectangleBorder(
+                                  borderRadius: BorderRadius.circular(8),
+                                  side: BorderSide(
+                                    color: _totalFreightPoolForProration > 0.004
+                                        ? const Color(0xFFFCD34D)
+                                        : const Color(0xFFCBD5E1),
+                                  ),
+                                ),
+                                clipBehavior: Clip.antiAlias,
+                                child: Padding(
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 10,
+                                    vertical: 8,
+                                  ),
+                                  child: Column(
+                                    crossAxisAlignment:
+                                        CrossAxisAlignment.stretch,
+                                    children: [
+                                      if (_freightAmount > 0.004)
+                                        Wrap(
+                                          spacing: 8,
+                                          runSpacing: 6,
+                                          crossAxisAlignment:
+                                              WrapCrossAlignment.center,
+                                          alignment:
+                                              WrapAlignment.spaceBetween,
+                                          children: [
+                                            InkWell(
+                                              key: const ValueKey(
+                                                  'supplier_invoice_prorate_freight_toggle'),
+                                              mouseCursor:
+                                                  SystemMouseCursors.click,
+                                              borderRadius:
+                                                  BorderRadius.circular(6),
+                                              onTap: () {
+                                                setState(() {
+                                                  _prorateFreight =
+                                                      !_prorateFreight;
+                                                  _recalculateItemsForFreightProration();
+                                                });
+                                              },
+                                              child: Padding(
+                                                padding:
+                                                    const EdgeInsets.symmetric(
+                                                  horizontal: 2,
+                                                  vertical: 2,
+                                                ),
+                                                child: Row(
+                                                  mainAxisSize:
+                                                      MainAxisSize.min,
+                                                  children: [
+                                                    IgnorePointer(
+                                                      child: SizedBox(
+                                                        height: 22,
+                                                        child: Switch(
+                                                          key: const ValueKey(
+                                                              'supplier_invoice_prorate_freight_switch'),
+                                                          value:
+                                                              _prorateFreight,
+                                                          activeThumbColor:
+                                                              const Color(
+                                                                  0xFFD97706),
+                                                          materialTapTargetSize:
+                                                              MaterialTapTargetSize
+                                                                  .shrinkWrap,
+                                                          onChanged: (_) {},
+                                                        ),
+                                                      ),
+                                                    ),
+                                                    const SizedBox(width: 4),
+                                                    const Flexible(
+                                                      child: Text(
+                                                        'Repartir este flete en el costo de los productos',
+                                                        style: TextStyle(
+                                                          fontSize: 11.5,
+                                                          fontWeight:
+                                                              FontWeight.w700,
+                                                          color:
+                                                              Color(0xFF334155),
+                                                        ),
+                                                      ),
+                                                    ),
+                                                  ],
+                                                ),
+                                              ),
+                                            ),
+                                            if (!_showExternalFreightField &&
+                                                _externalFreightAmount <= 0.004)
+                                              OutlinedButton.icon(
+                                                key: const ValueKey(
+                                                    'supplier_invoice_external_freight_toggle'),
+                                                onPressed: () {
+                                                  bool hasOpenShift = false;
+                                                  try {
+                                                    final cr = context.read<
+                                                        CashRegisterProvider?>();
+                                                    hasOpenShift =
+                                                        cr?.currentShift !=
+                                                                null &&
+                                                            cr!.currentShift!
+                                                                .isOpen;
+                                                  } catch (_) {}
+                                                  setState(() {
+                                                    _showExternalFreightField =
+                                                        true;
+                                                    _externalFreightPaymentMode =
+                                                        hasOpenShift
+                                                            ? 'cash_register'
+                                                            : 'owner_funds';
+                                                  });
+                                                },
+                                                icon: const Icon(
+                                                  Icons.local_shipping_outlined,
+                                                  size: 14,
+                                                ),
+                                                label: const Text(
+                                                  '+ Sumar transporte aparte',
+                                                  style: TextStyle(
+                                                    fontSize: 11,
+                                                    fontWeight: FontWeight.w700,
+                                                  ),
+                                                ),
+                                                style: OutlinedButton.styleFrom(
+                                                  foregroundColor:
+                                                      const Color(0xFF1D4ED8),
+                                                  backgroundColor: Colors.white,
+                                                  side: const BorderSide(
+                                                    color: Color(0xFF93C5FD),
+                                                  ),
+                                                  padding:
+                                                      const EdgeInsets.symmetric(
+                                                    horizontal: 8,
+                                                    vertical: 4,
+                                                  ),
+                                                  visualDensity:
+                                                      VisualDensity.compact,
+                                                  tapTargetSize:
+                                                      MaterialTapTargetSize
+                                                          .shrinkWrap,
+                                                  shape: RoundedRectangleBorder(
+                                                    borderRadius:
+                                                        BorderRadius.circular(
+                                                            7),
+                                                  ),
+                                                ),
+                                              ),
+                                          ],
+                                        ),
+                                      if (_showExternalFreightField ||
+                                          _externalFreightAmount > 0.004) ...[
+                                        if (_freightAmount > 0.004)
+                                          const SizedBox(height: 6),
+                                        TextFormField(
+                                          key: const ValueKey(
+                                              'supplier_invoice_external_freight_input'),
+                                          controller: _externalFreightCtrl,
+                                          style: const TextStyle(fontSize: 12.5),
+                                          decoration: InputDecoration(
+                                            labelText:
+                                                'Flete de Transporte / Expreso Aparte (\$)',
+                                            helperText:
+                                                'Suma al costo real de los productos · No suma deuda ni IVA a este proveedor',
+                                            helperMaxLines: 2,
+                                            prefixText: '\$ ',
+                                            isDense: true,
+                                            filled: true,
+                                            fillColor: Colors.white,
+                                            contentPadding:
+                                                const EdgeInsets.symmetric(
+                                              horizontal: 8,
+                                              vertical: 7,
+                                            ),
+                                            suffixIcon: IconButton(
+                                              tooltip:
+                                                  'Quitar transporte aparte',
+                                              padding: EdgeInsets.zero,
+                                              constraints: const BoxConstraints(
+                                                minWidth: 26,
+                                                minHeight: 26,
+                                              ),
+                                              icon: const Icon(
+                                                Icons.close_rounded,
+                                                size: 15,
+                                              ),
+                                              onPressed: () {
+                                                setState(() {
+                                                  _externalFreightCtrl.clear();
+                                                  _externalFreightAmount = 0.0;
+                                                  _showExternalFreightField =
+                                                      false;
+                                                  _registerExternalFreightInCash =
+                                                      false;
+                                                  _recalculateItemsForFreightProration();
+                                                });
+                                              },
+                                            ),
+                                          ),
+                                          keyboardType: TextInputType.number,
+                                          inputFormatters: [
+                                            ArsThousandsInputFormatter(),
+                                          ],
+                                          onChanged: (v) {
+                                            setState(() {
+                                              _externalFreightAmount =
+                                                  ArsThousandsInputFormatter
+                                                      .parse(v);
+                                              if (_externalFreightAmount <=
+                                                  0.004) {
+                                                _registerExternalFreightInCash =
+                                                    false;
+                                              }
+                                              _recalculateItemsForFreightProration();
+                                            });
+                                          },
+                                        ),
+                                      ],
+                                      if (_prorateFreight ||
+                                          _externalFreightAmount > 0.004) ...[
+                                        const SizedBox(height: 6),
+                                        Wrap(
+                                          spacing: 6,
+                                          runSpacing: 4,
+                                          crossAxisAlignment:
+                                              WrapCrossAlignment.center,
+                                          children: [
+                                            const Text(
+                                              'Repartir según:',
+                                              style: TextStyle(
+                                                fontSize: 11,
+                                                fontWeight: FontWeight.w700,
+                                                color: Color(0xFF78350F),
+                                              ),
+                                            ),
+                                            ChoiceChip(
+                                              key: const ValueKey(
+                                                  'supplier_invoice_prorate_by_subtotal'),
+                                              label: const Text(
+                                                'Importe (\$)',
+                                                style: TextStyle(fontSize: 11),
+                                              ),
+                                              selected: _freightProrationMode !=
+                                                  'by_quantity',
+                                              visualDensity:
+                                                  VisualDensity.compact,
+                                              onSelected: (_) {
+                                                setState(() {
+                                                  _freightProrationMode =
+                                                      'by_subtotal';
+                                                  _recalculateItemsForFreightProration();
+                                                });
+                                              },
+                                            ),
+                                            ChoiceChip(
+                                              key: const ValueKey(
+                                                  'supplier_invoice_prorate_by_quantity'),
+                                              label: const Text(
+                                                'Cantidad de unidades',
+                                                style: TextStyle(fontSize: 11),
+                                              ),
+                                              selected: _freightProrationMode ==
+                                                  'by_quantity',
+                                              visualDensity:
+                                                  VisualDensity.compact,
+                                              onSelected: (_) {
+                                                setState(() {
+                                                  _freightProrationMode =
+                                                      'by_quantity';
+                                                  _recalculateItemsForFreightProration();
+                                                });
+                                              },
+                                            ),
+                                          ],
+                                        ),
+                                      ],
+                                      if (_externalFreightAmount > 0.004) ...[
+                                        const SizedBox(height: 6),
+                                        Builder(
+                                          builder: (context) {
+                                            CashRegisterProvider? crProv;
+                                            try {
+                                              crProv = context.watch<
+                                                  CashRegisterProvider?>();
+                                            } catch (_) {}
+                                            final hasOpenShiftUi = crProv ==
+                                                    null ||
+                                                (crProv.currentShift != null &&
+                                                    crProv
+                                                        .currentShift!.isOpen);
+                                            final showNoShiftWarn =
+                                                _registerExternalFreightInCash &&
+                                                    _externalFreightPaymentMode ==
+                                                        'cash_register' &&
+                                                    !hasOpenShiftUi &&
+                                                    !(_isEditing &&
+                                                        (_externalFreightShiftClosed ||
+                                                            _hadInitialActiveCashRegisterFreight));
+                                            return Container(
+                                              padding:
+                                                  const EdgeInsets.symmetric(
+                                                horizontal: 8,
+                                                vertical: 5,
+                                              ),
+                                              decoration: BoxDecoration(
+                                                color: Colors.white,
+                                                borderRadius:
+                                                    BorderRadius.circular(7),
+                                                border: Border.all(
+                                                  color: showNoShiftWarn
+                                                      ? Colors.orange.shade400
+                                                      : const Color(0xFFFDE68A),
+                                                ),
+                                              ),
+                                              child: Column(
+                                                crossAxisAlignment:
+                                                    CrossAxisAlignment.start,
+                                                children: [
+                                                  InkWell(
+                                                    key: const ValueKey(
+                                                        'supplier_invoice_pay_external_freight_toggle'),
+                                                    borderRadius:
+                                                        BorderRadius.circular(
+                                                            5),
+                                                    onTap: () => setState(() {
+                                                      _registerExternalFreightInCash =
+                                                          !_registerExternalFreightInCash;
+                                                    }),
+                                                    child: Row(
+                                                      children: [
+                                                        IgnorePointer(
+                                                          child: SizedBox(
+                                                            width: 20,
+                                                            height: 20,
+                                                            child: Checkbox(
+                                                              value:
+                                                                  _registerExternalFreightInCash,
+                                                              visualDensity:
+                                                                  VisualDensity
+                                                                      .compact,
+                                                              onChanged: (_) {},
+                                                            ),
+                                                          ),
+                                                        ),
+                                                        const SizedBox(
+                                                            width: 6),
+                                                        Expanded(
+                                                          child: Text(
+                                                            'Registrar pago al transporte (\$${_externalFreightAmount.toCurrency()}) en Caja al guardar',
+                                                            style:
+                                                                const TextStyle(
+                                                              fontSize: 11.2,
+                                                              fontWeight:
+                                                                  FontWeight
+                                                                      .w700,
+                                                              color: Color(
+                                                                  0xFF1E293B),
+                                                            ),
+                                                          ),
+                                                        ),
+                                                      ],
+                                                    ),
+                                                  ),
+                                                  if (_registerExternalFreightInCash) ...[
+                                                    const SizedBox(height: 4),
+                                                    Wrap(
+                                                      spacing: 6,
+                                                      runSpacing: 4,
+                                                      children: [
+                                                        ChoiceChip(
+                                                          label: const Text(
+                                                            'Efectivo Caja',
+                                                            style: TextStyle(
+                                                                fontSize: 10.5),
+                                                          ),
+                                                          selected:
+                                                              _externalFreightPaymentMode ==
+                                                                  'cash_register',
+                                                          visualDensity:
+                                                              VisualDensity
+                                                                  .compact,
+                                                          materialTapTargetSize:
+                                                              MaterialTapTargetSize
+                                                                  .shrinkWrap,
+                                                          onSelected: (_) =>
+                                                              setState(() =>
+                                                                  _externalFreightPaymentMode =
+                                                                      'cash_register'),
+                                                        ),
+                                                        ChoiceChip(
+                                                          label: const Text(
+                                                            'Transferencia',
+                                                            style: TextStyle(
+                                                                fontSize: 10.5),
+                                                          ),
+                                                          selected:
+                                                              _externalFreightPaymentMode ==
+                                                                  'transfer',
+                                                          visualDensity:
+                                                              VisualDensity
+                                                                  .compact,
+                                                          materialTapTargetSize:
+                                                              MaterialTapTargetSize
+                                                                  .shrinkWrap,
+                                                          onSelected: (_) =>
+                                                              setState(() =>
+                                                                  _externalFreightPaymentMode =
+                                                                      'transfer'),
+                                                        ),
+                                                        ChoiceChip(
+                                                          label: const Text(
+                                                            'Fondos Propios',
+                                                            style: TextStyle(
+                                                                fontSize: 10.5),
+                                                          ),
+                                                          selected:
+                                                              _externalFreightPaymentMode ==
+                                                                  'owner_funds',
+                                                          visualDensity:
+                                                              VisualDensity
+                                                                  .compact,
+                                                          materialTapTargetSize:
+                                                              MaterialTapTargetSize
+                                                                  .shrinkWrap,
+                                                          onSelected: (_) =>
+                                                              setState(() =>
+                                                                  _externalFreightPaymentMode =
+                                                                      'owner_funds'),
+                                                        ),
+                                                      ],
+                                                    ),
+                                                    if (showNoShiftWarn) ...[
+                                                      const SizedBox(height: 4),
+                                                      Text(
+                                                        'Sin turno abierto: abrí caja antes de guardar o elegí Transferencia / Fondos Propios.',
+                                                        style: TextStyle(
+                                                          fontSize: 10.5,
+                                                          fontWeight:
+                                                              FontWeight.w600,
+                                                          color: Colors
+                                                              .orange.shade900,
+                                                        ),
+                                                      ),
+                                                    ],
+                                                  ],
+                                                ],
+                                              ),
+                                            );
+                                          },
+                                        ),
+                                      ],
+                                    ],
+                                  ),
+                                ),
+                              ),
+                          ],
                           const SizedBox(height: 8),
                           Container(
                             width: double.infinity,
@@ -3027,8 +3787,9 @@ class _SupplierInvoiceFormDialogState extends State<SupplierInvoiceFormDialog> {
     }
 
     final prevCost = item.product.costPrice;
-    final double? costPctDiff = prevCost > 0.0001
-        ? ((item.newCost - prevCost) / prevCost) * 100.0
+    final effectiveNewUnitCost = _landedUnitCostForItem(item);
+    final double? costPctDiff = (prevCost > 0.0001 && effectiveNewUnitCost > 0)
+        ? ((effectiveNewUnitCost - prevCost) / prevCost) * 100.0
         : null;
     final bool isSpikeWarning =
         !item.enterByPackage && costPctDiff != null && costPctDiff >= 150.0;
@@ -3190,6 +3951,9 @@ class _SupplierInvoiceFormDialogState extends State<SupplierInvoiceFormDialog> {
                   item.dispose();
                   setState(() {
                     _items.removeAt(index);
+                    if (_totalFreightPoolForProration > 0.004) {
+                      _recalculateItemsForFreightProration();
+                    }
                     _autoRecalculateFiscalIfNeeded();
                   });
                 },
@@ -3302,6 +4066,9 @@ class _SupplierInvoiceFormDialogState extends State<SupplierInvoiceFormDialog> {
                         item.quantity = item.enterByPackage
                             ? double.parse((p * item.conversionFactor).toStringAsFixed(3))
                             : p;
+                        if (_totalFreightPoolForProration > 0.004) {
+                          _recalculateItemsForFreightProration();
+                        }
                         _autoRecalculateFiscalIfNeeded();
                       });
                     }
@@ -3388,6 +4155,43 @@ class _SupplierInvoiceFormDialogState extends State<SupplierInvoiceFormDialog> {
               ),
             ],
           ),
+          if (item.newCost > 0 && _freightPerUnitForItem(item) > 0.004)
+            Padding(
+              padding: const EdgeInsets.only(top: 5),
+              child: Container(
+                key: ValueKey(
+                    'invoice_item_landed_cost_${item.product.id}_$index'),
+                padding:
+                    const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                decoration: BoxDecoration(
+                  color: const Color(0xFFFFFBEB),
+                  borderRadius: BorderRadius.circular(6),
+                  border: Border.all(color: const Color(0xFFFDE68A)),
+                ),
+                child: Row(
+                  children: [
+                    const Icon(
+                      Icons.local_shipping_outlined,
+                      size: 14,
+                      color: Color(0xFFB45309),
+                    ),
+                    const SizedBox(width: 5),
+                    Expanded(
+                      child: Text(
+                        'Flete repartido +\$${_freightPerUnitForItem(item).toCurrency()}/u '
+                        '→ Costo Real: \$${_landedUnitCostForItem(item).toCurrency()} '
+                        '(Factura: \$${item.newCost.toCurrency()})',
+                        style: const TextStyle(
+                          fontSize: 11,
+                          fontWeight: FontWeight.w700,
+                          color: Color(0xFF92400E),
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
           if (isSpikeWarning)
             Container(
               key: ValueKey('cost_spike_warning_${item.product.id}_$index'),

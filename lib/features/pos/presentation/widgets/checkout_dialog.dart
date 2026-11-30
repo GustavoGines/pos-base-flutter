@@ -352,6 +352,9 @@ class _CheckoutDialogState extends State<CheckoutDialog> {
   PosProvider? _posProviderRef;
 
   late TextEditingController _shippingCostCtrl;
+  late TextEditingController _supplierFreightCtrl;
+  bool _expandSupplierFreight = false;
+  bool _passSupplierFreightToCustomer = false;
   final _deliveryAddressCtrl = TextEditingController();
 
   Customer? _selectedCustomer;
@@ -920,6 +923,33 @@ class _CheckoutDialogState extends State<CheckoutDialog> {
     }
   }
 
+  double _getCheckoutSupplierFreightAmountSafe(PosProvider? posProvider) {
+    if (widget.saleId != null || posProvider == null) return 0.0;
+    try {
+      return posProvider.checkoutSupplierFreightAmount;
+    } catch (_) {
+      return 0.0;
+    }
+  }
+
+  bool _getCheckoutSupplierFreightPassSafe(PosProvider? posProvider) {
+    if (widget.saleId != null || posProvider == null) return false;
+    try {
+      return posProvider.checkoutSupplierFreightPassToCustomer;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  bool _hasCartItemsSafe(PosProvider? posProvider) {
+    if (widget.saleId != null || posProvider == null) return false;
+    try {
+      return posProvider.cart.isNotEmpty;
+    } catch (_) {
+      return false;
+    }
+  }
+
   void _saveDraftToProvider() {
     final posProvider = _posProviderRef;
     if (_saleCompleted ||
@@ -979,6 +1009,8 @@ class _CheckoutDialogState extends State<CheckoutDialog> {
         shippingCostText: _shippingCostCtrl.text,
         deliveryAddress: _deliveryAddressCtrl.text,
         selectedCustomer: _selectedCustomer,
+        supplierFreightCostText: _supplierFreightCtrl.text,
+        supplierFreightPassToCustomer: _passSupplierFreightToCustomer,
       ));
     } catch (_) {}
   }
@@ -1028,6 +1060,13 @@ class _CheckoutDialogState extends State<CheckoutDialog> {
       _requiresDispatch = draft.requiresDispatch;
       _fulfillmentStatus = draft.fulfillmentStatus;
       _shippingCostCtrl = TextEditingController(text: draft.shippingCostText);
+      _passSupplierFreightToCustomer = draft.supplierFreightPassToCustomer;
+      final draftSupFreight =
+          ArsThousandsInputFormatter.parse(draft.supplierFreightCostText);
+      _expandSupplierFreight = draftSupFreight > 0.009;
+      _supplierFreightCtrl = TextEditingController(
+        text: draftSupFreight > 0.009 ? draftSupFreight.toArsInput() : '',
+      );
 
       if (customerChanged || customerDataUpdated) {
         if (currentCustomer != null) {
@@ -1088,6 +1127,14 @@ class _CheckoutDialogState extends State<CheckoutDialog> {
 
       _shippingCostCtrl = TextEditingController(
           text: initialShipping > 0 ? initialShipping.toArsInput() : '');
+      final existingSupFreight =
+          _getCheckoutSupplierFreightAmountSafe(posProvider);
+      _passSupplierFreightToCustomer =
+          _getCheckoutSupplierFreightPassSafe(posProvider);
+      _expandSupplierFreight = existingSupFreight > 0.009;
+      _supplierFreightCtrl = TextEditingController(
+        text: existingSupFreight > 0.009 ? existingSupFreight.toArsInput() : '',
+      );
     }
 
     // Sincronizar la memoria local del diálogo con el último flete usado
@@ -1500,6 +1547,7 @@ class _CheckoutDialogState extends State<CheckoutDialog> {
     }
     _cashTenderedCtrl.dispose();
     _shippingCostCtrl.dispose();
+    _supplierFreightCtrl.dispose();
     _cashTenderedFocus.dispose();
     _dialogFocusNode.dispose();
     _deliveryAddressCtrl.dispose();
@@ -1588,7 +1636,14 @@ class _CheckoutDialogState extends State<CheckoutDialog> {
   /// Cuando el flete cambia y hay UNA SOLA línea de pago, actualiza el
   /// monto automáticamente para que el Saldo Pendiente quede en $0.
   void _syncPaymentsWithGrandTotal() {
-    if (_lines.length != 1) return; // Solo auto-sync con pago único
+    if (_lines.length != 1) {
+      if (_lines.length > 1 &&
+          _lines.last.isAutoCalculated &&
+          !_lines.last.mpPaid) {
+        _onAmountChanged();
+      }
+      return;
+    }
     final line = _lines[0];
     if (line.mpPaid) return; // No sobrescribir monto de un pago electrónico ya acreditado
     final newTotal = _baseTotal + _shippingCostToApply;
@@ -1730,6 +1785,292 @@ class _CheckoutDialogState extends State<CheckoutDialog> {
   double get _baseTotal => _effectiveCartTotal + _currentIibbAmount;
 
   double get _grandTotal => _baseTotal + _totalSurcharge + _shippingCostToApply;
+
+  double get _parsedCheckoutSupplierFreight =>
+      ArsThousandsInputFormatter.parse(_supplierFreightCtrl.text);
+
+  void _applyGlobalSupplierFreightState() {
+    if (widget.saleId != null) return;
+    final posProvider = context.read<PosProvider>();
+    if (!_hasCartItemsSafe(posProvider)) return;
+    final amount = _parsedCheckoutSupplierFreight;
+    try {
+      posProvider.applyCheckoutSupplierFreight(
+        amount,
+        passToCustomer: _passSupplierFreightToCustomer,
+      );
+    } catch (_) {}
+    setState(() {});
+    _syncPaymentsWithGrandTotal();
+  }
+
+  Widget _buildSupplierFreightCheckoutSection() {
+    final amount = _parsedCheckoutSupplierFreight;
+    final isActive = amount > 0.009;
+    final hasPaidMp = _lines.any((l) => l.mpPaid);
+
+    return Container(
+      key: const ValueKey('checkout_supplier_freight_card'),
+      margin: const EdgeInsets.only(top: 8),
+      decoration: BoxDecoration(
+        color: isActive ? const Color(0xFFFFFBEB) : Colors.grey.shade50,
+        borderRadius: BorderRadius.circular(10),
+        border: Border.all(
+          color: isActive ? const Color(0xFFF59E0B) : Colors.grey.shade300,
+        ),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          InkWell(
+            key: const ValueKey('checkout_supplier_freight_header'),
+            borderRadius: BorderRadius.circular(9),
+            onTap: () => setState(
+              () => _expandSupplierFreight = !_expandSupplierFreight,
+            ),
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 9),
+              child: Row(
+                children: [
+                  Icon(
+                    Icons.inventory_2_outlined,
+                    size: 17,
+                    color: isActive
+                        ? const Color(0xFFB45309)
+                        : Colors.blueGrey.shade700,
+                  ),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: Text(
+                      'Costo Flete Proveedor (del pedido)',
+                      style: TextStyle(
+                        fontSize: 12.5,
+                        fontWeight: FontWeight.w700,
+                        color: isActive
+                            ? const Color(0xFF78350F)
+                            : Colors.blueGrey.shade800,
+                      ),
+                    ),
+                  ),
+                  if (isActive)
+                    Container(
+                      padding: const EdgeInsets.symmetric(
+                          horizontal: 7, vertical: 2),
+                      decoration: BoxDecoration(
+                        color: _passSupplierFreightToCustomer
+                            ? const Color(0xFFDBEAFE)
+                            : const Color(0xFFFEF3C7),
+                        borderRadius: BorderRadius.circular(999),
+                      ),
+                      child: Text(
+                        _passSupplierFreightToCustomer
+                            ? '+\$${amount.toCurrency()} al cobro'
+                            : '\$${amount.toCurrency()} en costo',
+                        style: TextStyle(
+                          fontSize: 10.8,
+                          fontWeight: FontWeight.w800,
+                          color: _passSupplierFreightToCustomer
+                              ? const Color(0xFF1E40AF)
+                              : const Color(0xFF92400E),
+                        ),
+                      ),
+                    ),
+                  const SizedBox(width: 4),
+                  Icon(
+                    _expandSupplierFreight
+                        ? Icons.keyboard_arrow_up_rounded
+                        : Icons.keyboard_arrow_down_rounded,
+                    size: 19,
+                    color: Colors.blueGrey.shade600,
+                  ),
+                ],
+              ),
+            ),
+          ),
+          if (_expandSupplierFreight) ...[
+            Divider(
+              height: 1,
+              color: isActive ? const Color(0xFFFDE68A) : Colors.grey.shade200,
+            ),
+            Padding(
+              padding: const EdgeInsets.fromLTRB(12, 8, 12, 10),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    'Ajusta el costo y ganancia de este ticket (sin cambiar precios de catálogo ni efectivo de caja).',
+                    style: TextStyle(
+                      fontSize: 11,
+                      color: Colors.blueGrey.shade700,
+                    ),
+                  ),
+                  const SizedBox(height: 8),
+                  SizedBox(
+                    height: 36,
+                    child: TextField(
+                      key: const ValueKey('checkout_supplier_freight_input'),
+                      controller: _supplierFreightCtrl,
+                      enabled: !hasPaidMp,
+                      keyboardType: TextInputType.number,
+                      inputFormatters: const [ArsThousandsInputFormatter()],
+                      style: const TextStyle(
+                        fontSize: 13,
+                        fontWeight: FontWeight.w800,
+                      ),
+                      decoration: InputDecoration(
+                        labelText: 'Monto de flete del proveedor (\$)',
+                        labelStyle: const TextStyle(fontSize: 11),
+                        prefixText: '\$ ',
+                        suffixIcon: _supplierFreightCtrl.text.trim().isNotEmpty
+                            ? IconButton(
+                                key: const ValueKey(
+                                    'checkout_supplier_freight_clear_btn'),
+                                padding: EdgeInsets.zero,
+                                constraints: const BoxConstraints(
+                                  minWidth: 24,
+                                  minHeight: 24,
+                                ),
+                                icon:
+                                    const Icon(Icons.close_rounded, size: 14),
+                                onPressed: hasPaidMp
+                                    ? null
+                                    : () {
+                                        _supplierFreightCtrl.clear();
+                                        _applyGlobalSupplierFreightState();
+                                      },
+                              )
+                            : null,
+                        filled: true,
+                        fillColor: Colors.white,
+                        isDense: true,
+                        contentPadding: const EdgeInsets.symmetric(
+                          horizontal: 8,
+                          vertical: 8,
+                        ),
+                        border: const OutlineInputBorder(),
+                      ),
+                      onChanged: (_) => _applyGlobalSupplierFreightState(),
+                    ),
+                  ),
+                  const SizedBox(height: 7),
+                  Row(
+                    children: [
+                      Expanded(
+                        child: InkWell(
+                          key: const ValueKey(
+                              'checkout_supplier_freight_absorb'),
+                          borderRadius: BorderRadius.circular(8),
+                          onTap: hasPaidMp
+                              ? null
+                              : () {
+                                  if (_passSupplierFreightToCustomer) {
+                                    _passSupplierFreightToCustomer = false;
+                                    _applyGlobalSupplierFreightState();
+                                  }
+                                },
+                          child: Container(
+                            padding: const EdgeInsets.symmetric(
+                                horizontal: 8, vertical: 7),
+                            decoration: BoxDecoration(
+                              color: !_passSupplierFreightToCustomer
+                                  ? const Color(0xFFFEF3C7)
+                                  : Colors.white,
+                              borderRadius: BorderRadius.circular(8),
+                              border: Border.all(
+                                color: !_passSupplierFreightToCustomer
+                                    ? const Color(0xFFD97706)
+                                    : Colors.grey.shade300,
+                                width:
+                                    !_passSupplierFreightToCustomer ? 1.4 : 1.0,
+                              ),
+                            ),
+                            child: Text(
+                              '🔒 No cobrar al cliente',
+                              textAlign: TextAlign.center,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(
+                                fontSize: 11.2,
+                                fontWeight: FontWeight.w700,
+                                color: !_passSupplierFreightToCustomer
+                                    ? const Color(0xFF92400E)
+                                    : Colors.blueGrey.shade800,
+                              ),
+                            ),
+                          ),
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: InkWell(
+                          key: const ValueKey(
+                              'checkout_supplier_freight_passthrough'),
+                          borderRadius: BorderRadius.circular(8),
+                          onTap: hasPaidMp
+                              ? null
+                              : () {
+                                  if (!_passSupplierFreightToCustomer) {
+                                    _passSupplierFreightToCustomer = true;
+                                    _applyGlobalSupplierFreightState();
+                                  }
+                                },
+                          child: Container(
+                            padding: const EdgeInsets.symmetric(
+                                horizontal: 8, vertical: 7),
+                            decoration: BoxDecoration(
+                              color: _passSupplierFreightToCustomer
+                                  ? const Color(0xFFDBEAFE)
+                                  : Colors.white,
+                              borderRadius: BorderRadius.circular(8),
+                              border: Border.all(
+                                color: _passSupplierFreightToCustomer
+                                    ? const Color(0xFF2563EB)
+                                    : Colors.grey.shade300,
+                                width:
+                                    _passSupplierFreightToCustomer ? 1.4 : 1.0,
+                              ),
+                            ),
+                            child: Text(
+                              '➕ Sumarlo al total a cobrar',
+                              textAlign: TextAlign.center,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(
+                                fontSize: 11.2,
+                                fontWeight: FontWeight.w700,
+                                color: _passSupplierFreightToCustomer
+                                    ? const Color(0xFF1E40AF)
+                                    : Colors.blueGrey.shade800,
+                              ),
+                            ),
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                  if (isActive) ...[
+                    const SizedBox(height: 6),
+                    Text(
+                      _passSupplierFreightToCustomer
+                          ? '➕ Se reparten \$${amount.toCurrency()} en los ítems y se actualiza el total a pagar.'
+                          : '🔒 No se cobra al cliente: \$${amount.toCurrency()} solo descuentan de la ganancia de este ticket.',
+                      style: TextStyle(
+                        fontSize: 11,
+                        fontWeight: FontWeight.w700,
+                        color: _passSupplierFreightToCustomer
+                            ? const Color(0xFF1E40AF)
+                            : const Color(0xFF92400E),
+                      ),
+                    ),
+                  ],
+                ],
+              ),
+            ),
+          ],
+        ],
+      ),
+    );
+  }
 
   Future<void> _openAgreedTotalRoundingDialog() async {
     if (widget.saleId != null) return;
@@ -5319,6 +5660,11 @@ class _CheckoutDialogState extends State<CheckoutDialog> {
                                 ],
                                 const SizedBox(height: 8),
                               ],
+
+                              if (widget.saleId == null &&
+                                  _hasCartItemsSafe(
+                                      context.watch<PosProvider>()))
+                                _buildSupplierFreightCheckoutSection(),
 
                               const SizedBox(height: 24),
                             ],

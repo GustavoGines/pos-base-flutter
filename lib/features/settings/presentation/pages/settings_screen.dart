@@ -2082,11 +2082,14 @@ class _SettingsScreenState extends State<SettingsScreen> {
         updated.isTrial &&
         updated.isFreshEmptyStore &&
         !updated.demoOnboardingDismissed &&
-        !updated.demoModeActive) {
+        !updated.demoModeActive &&
+        !DemoOnboardingDialog.isCurrentlyOpen) {
       await DemoOnboardingDialog.show(
         context,
         verticalProfile: provider.safeVerticalProfile,
         trialDays: updated.remainingLicenseDays,
+        navigatorKey: AppConfig.navigatorKey,
+        navigateHomeOnSeed: AppConfig.navigatorKey.currentState != null,
       );
     }
   }
@@ -5174,7 +5177,10 @@ class _SettingsScreenState extends State<SettingsScreen> {
                     key: Key('${keyScope}_demo_reset_btn'),
                     onPressed: provider.safeIsDemoActionBusy
                         ? null
-                        : () => DemoResetConfirmDialog.show(context),
+                        : () => DemoResetConfirmDialog.show(
+                              context,
+                              navigatorKey: AppConfig.navigatorKey,
+                            ),
                     icon:
                         const Icon(Icons.cleaning_services_rounded, size: 17),
                     label: const Text('Limpiar datos de ejemplo'),
@@ -5201,6 +5207,10 @@ class _SettingsScreenState extends State<SettingsScreen> {
                                   verticalProfile: provider.safeVerticalProfile,
                                   trialDays: provider
                                       .settings?.remainingLicenseDays,
+                                  navigatorKey: AppConfig.navigatorKey,
+                                  navigateHomeOnSeed:
+                                      AppConfig.navigatorKey.currentState !=
+                                          null,
                                 ),
                         icon: const Icon(Icons.rocket_launch_outlined, size: 16),
                         label: const Text('Ver opciones de inicio'),
@@ -5211,6 +5221,10 @@ class _SettingsScreenState extends State<SettingsScreen> {
                             ? null
                             : () => DemoEnvironmentCoordinator.seedAndHydrate(
                                   context,
+                                  navigatorKey: AppConfig.navigatorKey,
+                                  navigateHomeOnSuccess:
+                                      AppConfig.navigatorKey.currentState !=
+                                          null,
                                 ),
                         icon: provider.safeIsDemoActionBusy
                             ? const SizedBox(
@@ -5246,7 +5260,17 @@ class _SettingsScreenState extends State<SettingsScreen> {
                         : () async {
                             final cleaned =
                                 await DemoPrepareCleanTrialDialog.show(context);
-                            if (cleaned == true && mounted) {
+                            if (cleaned != true) return;
+                            final rootNav = AppConfig.navigatorKey.currentState;
+                            if (rootNav != null) {
+                              // `prepare-clean-trial` purga `cash_shifts`: volvemos
+                              // atómicamente a `/home` (Apertura de Caja), donde
+                              // `_HomeDemoOnboardingGate` abre el asistente limpio.
+                              rootNav.pushNamedAndRemoveUntil(
+                                '/home',
+                                (route) => false,
+                              );
+                            } else if (mounted) {
                               await DemoOnboardingDialog.show(
                                 context,
                                 verticalProfile: provider.safeVerticalProfile,

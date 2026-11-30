@@ -35,6 +35,7 @@ import '../widgets/print_labels_dialog.dart';
 import '../widgets/product_image_preview_dialog.dart';
 import '../widgets/product_hardware_fields_section.dart';
 import '../widgets/product_f7_calc_config_panel.dart';
+import '../widgets/catalog_freight_helper_panel.dart';
 import '../../../pos/domain/services/hardware_calculator_engine.dart';
 import '../../../auth/presentation/providers/auth_provider.dart';
 import '../../../auth/presentation/widgets/admin_pin_dialog.dart';
@@ -2528,7 +2529,37 @@ class _CatalogScreenState extends State<CatalogScreen> {
                         )
                       : Text('—', style: TextStyle(color: Colors.grey.shade400, fontSize: 13)),
                 ),
-              tableCell(flex: fCosto, child: Text('\$${p.costPrice.toCurrency()}', overflow: TextOverflow.ellipsis)),
+              tableCell(
+                flex: fCosto,
+                child: p.hasSupplierFreightBreakdown
+                    ? cellTooltip(
+                        message:
+                            'Costo Lista: \$${(p.baseCostPrice ?? 0).toCurrency()} + Flete: \$${p.supplierFreightCost!.toCurrency()} = Costo Real: \$${p.costPrice.toCurrency()}',
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Text(
+                              '\$${p.costPrice.toCurrency()}',
+                              overflow: TextOverflow.ellipsis,
+                            ),
+                            Text(
+                              'incl. flete \$${p.supplierFreightCost!.toCurrency()}',
+                              style: TextStyle(
+                                fontSize: 10,
+                                fontWeight: FontWeight.w600,
+                                color: Colors.amber.shade900,
+                              ),
+                              overflow: TextOverflow.ellipsis,
+                            ),
+                          ],
+                        ),
+                      )
+                    : Text(
+                        '\$${p.costPrice.toCurrency()}',
+                        overflow: TextOverflow.ellipsis,
+                      ),
+              ),
               tableCell(flex: fVenta, child: Text('\$${p.sellingPrice.toCurrency()}', style: const TextStyle(fontWeight: FontWeight.bold), overflow: TextOverflow.ellipsis)),
 
               tableCell(
@@ -4040,6 +4071,10 @@ class _ProductFormDialogState extends State<ProductFormDialog> {
   bool _deleteExistingImage = false;
   bool _clearStalePriceCard = false;
   bool _clearStalePriceWholesale = false;
+  double? _baseCostPrice;
+  double? _supplierFreightCost;
+  String? _supplierFreightMode;
+  double? _supplierFreightRawValue;
 
   bool get _isEditing => widget.product != null;
   bool get _isDuplicating => widget.product == null && widget.duplicateFrom != null;
@@ -4091,6 +4126,12 @@ class _ProductFormDialogState extends State<ProductFormDialog> {
           ? source.costPrice.toArsInput()
           : '',
     );
+    if (source != null && source.hasSupplierFreightBreakdown) {
+      _baseCostPrice = source.baseCostPrice;
+      _supplierFreightCost = source.supplierFreightCost;
+      _supplierFreightMode = source.supplierFreightMode;
+      _supplierFreightRawValue = source.supplierFreightRawValue;
+    }
     _priceCtrl = TextEditingController(
       text: source != null ? source.sellingPrice.toArsInput() : '',
     );
@@ -4701,6 +4742,22 @@ class _ProductFormDialogState extends State<ProductFormDialog> {
       if (!_isService && !_isCombo && (_calcConfig != null || _clearCalcConfig))
         'calc_config': _calcConfig,
       'cost_price': effectiveCostPrice,
+      'base_cost_price':
+          (!_isService && !_isCombo && (_supplierFreightCost ?? 0) > 0.004)
+              ? (_baseCostPrice ?? 0.0)
+              : null,
+      'supplier_freight_cost':
+          (!_isService && !_isCombo && (_supplierFreightCost ?? 0) > 0.004)
+              ? _supplierFreightCost
+              : null,
+      'supplier_freight_mode':
+          (!_isService && !_isCombo && (_supplierFreightCost ?? 0) > 0.004)
+              ? (_supplierFreightMode ?? 'per_unit')
+              : null,
+      'supplier_freight_raw_value':
+          (!_isService && !_isCombo && (_supplierFreightCost ?? 0) > 0.004)
+              ? (_supplierFreightRawValue ?? _supplierFreightCost)
+              : null,
       'selling_price': ArsThousandsInputFormatter.parse(_priceCtrl.text),
       'iva_rate': _ivaRate,
       if (stockModified) 'stock': parsedStock,
@@ -4914,6 +4971,10 @@ class _ProductFormDialogState extends State<ProductFormDialog> {
       _costIsAuto = false;
       _priceIsAuto = false;
       _priceAnchor = null;
+      _baseCostPrice = null;
+      _supplierFreightCost = null;
+      _supplierFreightMode = null;
+      _supplierFreightRawValue = null;
       _calcConfig = null;
       _clearCalcConfig = false;
       _selectedImagePath = null;
@@ -5945,15 +6006,15 @@ class _ProductFormDialogState extends State<ProductFormDialog> {
                           // Código Interno (PLU) + Código de barras
                           TextFormField(
                             controller: _internalCodeCtrl,
-                            maxLength: 5,
+                            maxLength: 12,
                             decoration: const InputDecoration(
                               labelText: 'PLU (Interno) *',
                               prefixIcon: Icon(Icons.numbers),
                               counterText: '',
-                              helperText: '5 dígitos numéricos',
+                              helperText: '5 dígitos o cód. interno',
                               isDense: true,
                             ),
-                            keyboardType: TextInputType.number,
+                            keyboardType: TextInputType.text,
                           ),
                           if (!_isService) ...[
                             const SizedBox(height: 12),
@@ -5999,15 +6060,15 @@ class _ProductFormDialogState extends State<ProductFormDialog> {
                                           flex: 4,
                                           child: TextFormField(
                                             controller: _internalCodeCtrl,
-                                            maxLength: 5,
+                                            maxLength: 12,
                                             decoration: const InputDecoration(
                                               labelText: 'PLU (Interno) *',
                                               prefixIcon: Icon(Icons.numbers),
                                               counterText: '',
-                                              helperText: '5 dígitos numéricos',
+                                              helperText: '5 dígitos o cód. interno',
                                               isDense: true,
                                             ),
-                                            keyboardType: TextInputType.number,
+                                            keyboardType: TextInputType.text,
                                           ),
                                         ),
                                         const SizedBox(width: 12),
@@ -7452,9 +7513,61 @@ class _ProductFormDialogState extends State<ProductFormDialog> {
       ));
     }
 
+    final conversionFactorVal = double.tryParse(
+          _conversionFactorCtrl.text.trim().replaceAll(',', '.'),
+        ) ??
+        1.0;
+    final freightHelper = Padding(
+      padding: const EdgeInsets.only(top: 8),
+      child: CatalogFreightHelperPanel(
+        costController: _costCtrl,
+        priceController: _priceCtrl,
+        marginController: _marginCtrl,
+        initialPackageQty: conversionFactorVal > 0 ? conversionFactorVal : 1.0,
+        initialBaseCost: _baseCostPrice,
+        initialFreightCost: _supplierFreightCost,
+        initialFreightMode: _supplierFreightMode,
+        initialFreightRawValue: _supplierFreightRawValue,
+        resetSignal: _batchCreatedCount,
+        onFreightBreakdownChanged: ({
+          double? baseCostPrice,
+          double? supplierFreightCost,
+          String? supplierFreightMode,
+          double? supplierFreightRawValue,
+        }) {
+          _baseCostPrice = baseCostPrice;
+          _supplierFreightCost = supplierFreightCost;
+          _supplierFreightMode = supplierFreightMode;
+          _supplierFreightRawValue = supplierFreightRawValue;
+        },
+        onApplyValues: ({
+          required double cost,
+          required double? sellingPrice,
+          required double? marginPct,
+        }) {
+          _isAutoCalculating = true;
+          _costCtrl.text = cost > 0 ? cost.toArsInput() : '';
+          if (conversionFactorVal > 1.0) {
+            _packageCostCtrl.text =
+                cost > 0 ? (cost * conversionFactorVal).toArsInput() : '';
+          }
+          _costIsAuto = false;
+          if (sellingPrice != null && sellingPrice > 0) {
+            _priceCtrl.text = sellingPrice.toArsInput();
+          }
+          if (marginPct != null) {
+            _marginCtrl.text = marginPct.toCleanMargin();
+          }
+          _isAutoCalculating = false;
+          setState(() {});
+        },
+      ),
+    );
+
     // Producto Físico estándar
     if (isNarrow) {
       return withStalePriceCardWarning(Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
           TextFormField(
             controller: _costCtrl,
@@ -7489,52 +7602,61 @@ class _ProductFormDialogState extends State<ProductFormDialog> {
             const SizedBox(height: 12),
             buildIvaField(),
           ],
+          freightHelper,
         ],
       ));
     }
 
-    return withStalePriceCardWarning(Row(
-      crossAxisAlignment: CrossAxisAlignment.start,
+    return withStalePriceCardWarning(Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        Expanded(
-          flex: 3,
-          child: TextFormField(
-            controller: _costCtrl,
-            decoration: const InputDecoration(
-              labelText: 'Precio Costo (Opc.)',
-              prefixText: '\$ ',
-              hintText: '0',
-              isDense: true,
+        Row(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Expanded(
+              flex: 3,
+              child: TextFormField(
+                controller: _costCtrl,
+                decoration: const InputDecoration(
+                  labelText: 'Precio Costo (Opc.)',
+                  prefixText: '\$ ',
+                  hintText: '0',
+                  isDense: true,
+                ),
+                keyboardType:
+                    const TextInputType.numberWithOptions(decimal: true),
+                inputFormatters: [ArsThousandsInputFormatter()],
+                validator: (v) {
+                  if (v == null || v.trim().isEmpty) return null;
+                  final parsed = ArsThousandsInputFormatter.tryParse(v);
+                  if (parsed == null || parsed < 0) return 'Monto inválido';
+                  return null;
+                },
+              ),
             ),
-            keyboardType: const TextInputType.numberWithOptions(decimal: true),
-            inputFormatters: [ArsThousandsInputFormatter()],
-            validator: (v) {
-              if (v == null || v.trim().isEmpty) return null;
-              final parsed = ArsThousandsInputFormatter.tryParse(v);
-              if (parsed == null || parsed < 0) return 'Monto inválido';
-              return null;
-            },
-          ),
-        ),
-        const SizedBox(width: 12),
-        Expanded(
-          flex: 2,
-          child: TextFormField(
-            controller: _marginCtrl,
-            decoration: const InputDecoration(
-              labelText: '% Margen',
-              suffixText: '%',
-              isDense: true,
+            const SizedBox(width: 12),
+            Expanded(
+              flex: 2,
+              child: TextFormField(
+                controller: _marginCtrl,
+                decoration: const InputDecoration(
+                  labelText: '% Margen',
+                  suffixText: '%',
+                  isDense: true,
+                ),
+                keyboardType:
+                    const TextInputType.numberWithOptions(decimal: true),
+              ),
             ),
-            keyboardType: const TextInputType.numberWithOptions(decimal: true),
-          ),
+            const SizedBox(width: 12),
+            Expanded(flex: 3, child: buildPriceField()),
+            if (isResponsableInscripto) ...[
+              const SizedBox(width: 12),
+              Expanded(flex: 2, child: buildIvaField()),
+            ],
+          ],
         ),
-        const SizedBox(width: 12),
-        Expanded(flex: 3, child: buildPriceField()),
-        if (isResponsableInscripto) ...[
-          const SizedBox(width: 12),
-          Expanded(flex: 2, child: buildIvaField()),
-        ],
+        freightHelper,
       ],
     ));
   }
@@ -9544,11 +9666,21 @@ class _QuickPriceEditDialogState extends State<_QuickPriceEditDialog> {
   bool _priceIsAuto = false;
   bool _costIsAuto = false;
   bool _saving = false;
+  double? _baseCostPrice;
+  double? _supplierFreightCost;
+  String? _supplierFreightMode;
+  double? _supplierFreightRawValue;
 
   @override
   void initState() {
     super.initState();
     final p = widget.product;
+    if (p.hasSupplierFreightBreakdown) {
+      _baseCostPrice = p.baseCostPrice;
+      _supplierFreightCost = p.supplierFreightCost;
+      _supplierFreightMode = p.supplierFreightMode;
+      _supplierFreightRawValue = p.supplierFreightRawValue;
+    }
     _costCtrl = TextEditingController(
       text: p.costPrice > 0 ? p.costPrice.toArsInput() : '',
     );
@@ -9707,10 +9839,23 @@ class _QuickPriceEditDialogState extends State<_QuickPriceEditDialog> {
         : 0.0;
 
     setState(() => _saving = true);
+    final hasFreightBreakdown =
+        !widget.product.isCombo &&
+        !widget.product.isService &&
+        (_supplierFreightCost ?? 0.0) > 0.004;
     final updated = await widget.provider.updateProductPriceFromPos(
       widget.product.id,
       sellingPrice: newSelling,
       costPrice: widget.product.isCombo ? null : newCost,
+      baseCostPrice: hasFreightBreakdown ? (_baseCostPrice ?? 0.0) : null,
+      supplierFreightCost: hasFreightBreakdown ? _supplierFreightCost : null,
+      supplierFreightMode:
+          hasFreightBreakdown ? (_supplierFreightMode ?? 'per_unit') : null,
+      supplierFreightRawValue: hasFreightBreakdown
+          ? (_supplierFreightRawValue ?? _supplierFreightCost)
+          : null,
+      clearFreightBreakdown:
+          !widget.product.isCombo && !hasFreightBreakdown,
     );
     if (!mounted) return;
     setState(() => _saving = false);
@@ -9744,7 +9889,7 @@ class _QuickPriceEditDialogState extends State<_QuickPriceEditDialog> {
       icon: Icons.price_change_outlined,
       accent: AppModalAccent.amber,
       compact: true,
-      maxWidth: 460,
+      maxWidth: 620,
       onClose: _saving ? null : () => Navigator.of(context).pop(),
       bodyPadding: const EdgeInsets.all(18),
       body: Form(
@@ -9816,6 +9961,13 @@ class _QuickPriceEditDialogState extends State<_QuickPriceEditDialog> {
                       if (parsed == null || parsed <= 0) {
                         return 'Mayor a 0';
                       }
+                      if (!p.isCombo && !p.isService) {
+                        final cost =
+                            ArsThousandsInputFormatter.parse(_costCtrl.text);
+                        if (cost > 0 && parsed < cost) {
+                          return 'Menor al costo';
+                        }
+                      }
                       return null;
                     },
                     onFieldSubmitted: (_) => _save(),
@@ -9823,6 +9975,51 @@ class _QuickPriceEditDialogState extends State<_QuickPriceEditDialog> {
                 ),
               ],
             ),
+            if (!p.isCombo && !p.isService) ...[
+              const SizedBox(height: 10),
+              CatalogFreightHelperPanel(
+                compact: true,
+                costController: _costCtrl,
+                priceController: _priceCtrl,
+                marginController: _marginCtrl,
+                initialPackageQty:
+                    (p.conversionFactor != null && p.conversionFactor! > 0)
+                        ? p.conversionFactor!
+                        : 1.0,
+                initialBaseCost: _baseCostPrice,
+                initialFreightCost: _supplierFreightCost,
+                initialFreightMode: _supplierFreightMode,
+                initialFreightRawValue: _supplierFreightRawValue,
+                onFreightBreakdownChanged: ({
+                  double? baseCostPrice,
+                  double? supplierFreightCost,
+                  String? supplierFreightMode,
+                  double? supplierFreightRawValue,
+                }) {
+                  _baseCostPrice = baseCostPrice;
+                  _supplierFreightCost = supplierFreightCost;
+                  _supplierFreightMode = supplierFreightMode;
+                  _supplierFreightRawValue = supplierFreightRawValue;
+                },
+                onApplyValues: ({
+                  required double cost,
+                  required double? sellingPrice,
+                  required double? marginPct,
+                }) {
+                  _isAutoCalculating = true;
+                  _costCtrl.text = cost > 0 ? cost.toArsInput() : '';
+                  _costIsAuto = false;
+                  if (sellingPrice != null && sellingPrice > 0) {
+                    _priceCtrl.text = sellingPrice.toArsInput();
+                  }
+                  if (marginPct != null) {
+                    _marginCtrl.text = marginPct.toCleanMargin();
+                  }
+                  _isAutoCalculating = false;
+                  setState(() {});
+                },
+              ),
+            ],
           ],
         ),
       ),

@@ -198,6 +198,15 @@ class CashRegisterProvider with ChangeNotifier {
     _isLoading = value;
     notifyListeners();
   }
+
+  /// Limpia inmediatamente en memoria el turno activo y el historial local
+  /// (usado al ejecutar `demo/reset` o `prepare-clean-trial` donde el backend purga `cash_shifts`).
+  void clearCurrentShiftState() {
+    _currentShift = null;
+    _shiftsHistory = [];
+    _clearError();
+    notifyListeners();
+  }
   
   void _clearError() {
     _errorMessage = null;

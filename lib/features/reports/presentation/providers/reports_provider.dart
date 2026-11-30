@@ -203,6 +203,10 @@ class ReportsProvider extends ChangeNotifier {
       double.tryParse(_balanceTotals['avg_margin_pct']?.toString() ?? '0') ?? 0;
   double get balanceTotalCost =>
       double.tryParse(_balanceTotals['total_cost']?.toString() ?? '0') ?? 0;
+  double get balanceTotalFreightInCost =>
+      double.tryParse(
+          _balanceTotals['total_freight_in_cost']?.toString() ?? '0') ??
+      0;
   double get balanceGrossProfit =>
       double.tryParse(_balanceTotals['gross_profit']?.toString() ?? '') ??
       (balanceTotalRevenue - balanceTotalCost);

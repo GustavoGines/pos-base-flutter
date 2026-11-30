@@ -1115,6 +1115,11 @@ class CatalogProvider with ChangeNotifier {
     String? name,
     double? sellingPrice,
     double? costPrice,
+    double? baseCostPrice,
+    double? supplierFreightCost,
+    String? supplierFreightMode,
+    double? supplierFreightRawValue,
+    bool clearFreightBreakdown = false,
     double? ivaRate,
     String? barcode,
   }) async {
@@ -1125,6 +1130,18 @@ class CatalogProvider with ChangeNotifier {
       if (cleanName != null && cleanName.isNotEmpty) 'name': cleanName,
       if (sellingPrice != null) 'selling_price': sellingPrice,
       if (costPrice != null) 'cost_price': costPrice,
+      if (clearFreightBreakdown) ...{
+        'base_cost_price': null,
+        'supplier_freight_cost': null,
+        'supplier_freight_mode': null,
+        'supplier_freight_raw_value': null,
+      } else if (supplierFreightCost != null && supplierFreightCost > 0.004) ...{
+        'base_cost_price': baseCostPrice ?? 0.0,
+        'supplier_freight_cost': supplierFreightCost,
+        'supplier_freight_mode': supplierFreightMode ?? 'per_unit',
+        'supplier_freight_raw_value':
+            supplierFreightRawValue ?? supplierFreightCost,
+      },
       if (ivaRate != null) 'iva_rate': ivaRate,
       if (cleanBarcode != null && cleanBarcode.isNotEmpty) 'barcode': cleanBarcode,
     };
@@ -1355,6 +1372,10 @@ class CatalogProvider with ChangeNotifier {
       barcode: incoming.barcode ?? existing.barcode,
       internalCode: incoming.internalCode,
       costPrice: incoming.costPrice,
+      baseCostPrice: incoming.baseCostPrice,
+      supplierFreightCost: incoming.supplierFreightCost,
+      supplierFreightMode: incoming.supplierFreightMode,
+      supplierFreightRawValue: incoming.supplierFreightRawValue,
       sellingPrice: incoming.sellingPrice,
       priceWholesale: incoming.priceWholesale,
       priceCard: incoming.priceCard,
@@ -2057,14 +2078,16 @@ class CatalogProvider with ChangeNotifier {
     required String filename,
     int? defaultSupplierId,
     double? defaultMarginPercent,
+    double? freightPercent,
   }) async {
     _isLoading = true;
     _errorMessage = null;
     notifyListeners();
     try {
       Map<String, dynamic> result;
-      final hasOptions =
-          defaultSupplierId != null || defaultMarginPercent != null;
+      final hasOptions = defaultSupplierId != null ||
+          defaultMarginPercent != null ||
+          (freightPercent != null && freightPercent > 0);
       if (hasOptions && repository is CatalogRepositoryImpl) {
         result = await (repository as CatalogRepositoryImpl)
             .importProductsWithOptions(
@@ -2072,6 +2095,7 @@ class CatalogProvider with ChangeNotifier {
           filename,
           defaultSupplierId: defaultSupplierId,
           defaultMarginPercent: defaultMarginPercent,
+          freightPercent: freightPercent,
         );
       } else {
         result = await repository.importProducts(fileBytes, filename);
