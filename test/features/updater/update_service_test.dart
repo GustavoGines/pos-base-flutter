@@ -275,6 +275,60 @@ void main() {
       expect(results[1].backendUpdate?.version, equals('2.1.2'));
       expect(UpdateService.isCheckingNotifier.value, isFalse);
     });
+
+    test(
+        'Anti-Split-Brain: detecta desfase local (Backend 1.8.5 < App 2.2.2) solo en PC Servidor Principal y no en Terminales Secundarias',
+        () async {
+      final client = MockClient((request) async {
+        if (request.url.path.endsWith('/version-check')) {
+          return http.Response(jsonEncode({'version': '1.8.5'}), 200);
+        }
+        return http.Response(
+          jsonEncode({
+            'success': true,
+            'update_available': true,
+            'data': {
+              'version': '2.2.2',
+              'download_url': null,
+              'changelog': 'Salto 2.2.2',
+              'is_critical': false,
+              'can_auto_update': false,
+              'ota_block_reason': 'missing_license',
+            },
+          }),
+          200,
+        );
+      });
+
+      final service = UpdateService();
+      service.configureForTesting(
+        httpClient: client,
+        frontendVersionProvider: () async => '2.2.2',
+        isLocalMachineChecker: (_) async => true,
+        forceAllowInDebug: true,
+      );
+
+      final mainServerRes = await service.checkUpdate(throwErrors: true);
+      expect(mainServerRes.hasLocalServerSplitBrain, isTrue);
+      expect(mainServerRes.currentRemoteBackendVersion, equals('1.8.5'));
+      expect(mainServerRes.canAutoUpdate, isFalse);
+
+      // En Caja Secundaria LAN jamás marca hasLocalServerSplitBrain local
+      service.configureForTesting(
+        httpClient: client,
+        frontendVersionProvider: () async => '2.2.2',
+        isLocalMachineChecker: (_) async => false,
+        forceAllowInDebug: true,
+      );
+      final secondaryRes = await service.checkUpdate(throwErrors: true);
+      expect(secondaryRes.hasLocalServerSplitBrain, isFalse);
+      expect(secondaryRes.isSecondaryLanTerminal, isTrue);
+
+      // Comparador SemVer puro
+      expect(UpdateService.compareSemver('1.8.5', '2.2.2'), lessThan(0));
+      expect(UpdateService.compareSemver('v2.2.2', '2.2.2+15'), equals(0));
+      expect(UpdateService.compareSemver('2.3.0', '2.2.9'), greaterThan(0));
+    });
   });
 
   group('UpdateBadgeWidget - Reactividad Visual Stable vs Beta', () {

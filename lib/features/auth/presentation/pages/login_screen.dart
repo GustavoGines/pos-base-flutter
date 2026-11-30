@@ -10,6 +10,7 @@ import '../../../settings/presentation/providers/settings_provider.dart';
 import '../../../cash_register/presentation/providers/cash_register_provider.dart';
 import 'package:package_info_plus/package_info_plus.dart';
 import '../../../updater/data/services/update_service.dart';
+import '../../../updater/data/services/ota_startup_checker.dart';
 import '../../../updater/presentation/widgets/update_dialog.dart';
 import '../../../updater/data/models/update_info.dart';
 import '../../../updater/data/services/mobile_update_service.dart';
@@ -38,6 +39,8 @@ class _LoginScreenState extends State<LoginScreen> with SingleTickerProviderStat
   
   UpdateInfo? _frontendUpdate;
   UpdateInfo? _backendUpdate;
+  String? _localServerSplitBrainBackendVersion;
+  bool _retryingSplitBrainSync = false;
   String _appVersion = '';
   bool _updateCheckCompleted = false;
   bool _waitingForSplash = false;
@@ -142,12 +145,16 @@ class _LoginScreenState extends State<LoginScreen> with SingleTickerProviderStat
       }
 
       final result = await UpdateService().checkUpdate(throwErrors: true);
+      final String? splitBrainVer = result.hasLocalServerSplitBrain
+          ? result.currentRemoteBackendVersion
+          : null;
 
       if (result.hasAny && !result.canAutoUpdate) {
         if (mounted) {
           setState(() {
             _frontendUpdate = null;
             _backendUpdate = null;
+            _localServerSplitBrainBackendVersion = splitBrainVer;
             _updateCheckCompleted = true;
           });
         }
@@ -171,12 +178,38 @@ class _LoginScreenState extends State<LoginScreen> with SingleTickerProviderStat
           return;
         }
 
-        // Actualizaciones no críticas → badges en pantalla de login
         setState(() {
           _frontendUpdate = result.frontendUpdate;
           _backendUpdate = result.backendUpdate;
+          _localServerSplitBrainBackendVersion = splitBrainVer;
           _updateCheckCompleted = true;
         });
+
+        // Guardia Anti-Split-Brain en PC Servidor Principal:
+        // Si el Backend local quedó en una versión menor (ej. 1.8.5 < 2.2.2) y main.dart no está
+        // ejecutando ya el diálogo de Fase 2, disparar automáticamente la actualización del Servidor.
+        if (splitBrainVer != null &&
+            result.frontendUpdate == null &&
+            result.backendUpdate != null &&
+            result.backendUpdate!.canAutoUpdate &&
+            !UpdateDialog.isDialogActive &&
+            OtaStartupChecker.check() == null) {
+          final completed = await showDialog<bool>(
+            context: context,
+            barrierDismissible: false,
+            builder: (_) => UpdateDialog(
+              updateInfo: result.backendUpdate!,
+              autoStart: true,
+            ),
+          );
+          if (completed == true && mounted) {
+            OtaStartupChecker.clearState();
+            try {
+              await context.read<SettingsProvider>().loadSettings(isSilent: true);
+            } catch (_) {}
+            await _checkForUpdates();
+          }
+        }
       } else {
         // El usuario entró rápido y el login ya se destruyó → popup global
         final globalContext = AppConfig.navigatorKey.currentContext;
@@ -316,8 +349,75 @@ class _LoginScreenState extends State<LoginScreen> with SingleTickerProviderStat
   bool _isSubmitting = false;
   bool _isNavigating = false;
 
+  Future<void> _triggerSplitBrainServerUpdate() async {
+    if (_retryingSplitBrainSync || UpdateDialog.isDialogActive) return;
+    setState(() {
+      _retryingSplitBrainSync = true;
+      _errorDetail = null;
+    });
+    try {
+      final result = await UpdateService().checkUpdate(throwErrors: true);
+      if (!mounted) return;
+      final splitBrainVer = result.hasLocalServerSplitBrain
+          ? result.currentRemoteBackendVersion
+          : null;
+      setState(() {
+        _frontendUpdate = result.canAutoUpdate ? result.frontendUpdate : null;
+        _backendUpdate = result.canAutoUpdate ? result.backendUpdate : null;
+        _localServerSplitBrainBackendVersion = splitBrainVer;
+        _updateCheckCompleted = true;
+      });
+
+      if (splitBrainVer == null) {
+        OtaStartupChecker.clearState();
+        return;
+      }
+
+      if (result.backendUpdate != null && result.backendUpdate!.canAutoUpdate) {
+        final completed = await showDialog<bool>(
+          context: context,
+          barrierDismissible: false,
+          builder: (_) => UpdateDialog(
+            updateInfo: result.backendUpdate!,
+            autoStart: true,
+          ),
+        );
+        if (completed == true && mounted) {
+          OtaStartupChecker.clearState();
+          try {
+            await context.read<SettingsProvider>().loadSettings(isSilent: true);
+          } catch (_) {}
+          await _checkForUpdates();
+        }
+      } else {
+        setState(() {
+          _errorDetail =
+              'No se pudo descargar el paquete del Servidor v$_appVersion (${result.otaBlockReason ?? "sin paquete disponible en este canal"}). Verificá la conexión a internet e intentá nuevamente.';
+        });
+      }
+    } catch (e) {
+      if (mounted) {
+        setState(() {
+          _errorDetail = e.toString().replaceFirst('Exception: ', '');
+        });
+      }
+    } finally {
+      if (mounted) {
+        setState(() => _retryingSplitBrainSync = false);
+      }
+    }
+  }
+
   Future<void> _submitPin() async {
     if (_isSubmitting || _isNavigating) return;
+    if (_localServerSplitBrainBackendVersion != null) {
+      setState(() {
+        _pin = '';
+        _errorDetail =
+            'El Servidor Local sigue en v$_localServerSplitBrainBackendVersion mientras la App ya está en v$_appVersion. Completá la actualización del Servidor antes de ingresar.';
+      });
+      return;
+    }
     
     setState(() => _isSubmitting = true);
     try {
@@ -757,6 +857,67 @@ class _LoginScreenState extends State<LoginScreen> with SingleTickerProviderStat
                           ),
                         ),
 
+                        // ── Alerta Anti-Split-Brain en PC Servidor ────
+                        if (_localServerSplitBrainBackendVersion != null) ...[
+                          Container(
+                            width: double.infinity,
+                            padding: const EdgeInsets.all(12),
+                            decoration: BoxDecoration(
+                              color: Colors.amber.shade50,
+                              border: Border.all(color: Colors.amber.shade400),
+                              borderRadius: BorderRadius.circular(10),
+                            ),
+                            child: Column(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                Text(
+                                  'Actualización del Servidor Local pendiente (v$_localServerSplitBrainBackendVersion → v$_appVersion). Sincronizá la Base de Datos antes de operar.',
+                                  style: TextStyle(
+                                    color: Colors.amber.shade900,
+                                    fontSize: 12,
+                                    fontWeight: FontWeight.w600,
+                                  ),
+                                  textAlign: TextAlign.center,
+                                ),
+                                const SizedBox(height: 8),
+                                SizedBox(
+                                  width: double.infinity,
+                                  child: FilledButton.icon(
+                                    style: FilledButton.styleFrom(
+                                      backgroundColor: const Color(0xFF0D9488),
+                                      foregroundColor: Colors.white,
+                                      padding: const EdgeInsets.symmetric(vertical: 10),
+                                    ),
+                                    onPressed: _retryingSplitBrainSync
+                                        ? null
+                                        : _triggerSplitBrainServerUpdate,
+                                    icon: _retryingSplitBrainSync
+                                        ? const SizedBox(
+                                            width: 14,
+                                            height: 14,
+                                            child: CircularProgressIndicator(
+                                              strokeWidth: 2,
+                                              color: Colors.white,
+                                            ),
+                                          )
+                                        : const Icon(Icons.dns_rounded, size: 16),
+                                    label: Text(
+                                      _retryingSplitBrainSync
+                                          ? 'Conectando...'
+                                          : 'Actualizar Servidor Local',
+                                      style: const TextStyle(
+                                        fontSize: 12,
+                                        fontWeight: FontWeight.bold,
+                                      ),
+                                    ),
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                          const SizedBox(height: 12),
+                        ],
+
                         // ── Mensaje de error ──────────────────────────
                         if (_errorDetail != null)
                           Container(
@@ -856,7 +1017,15 @@ class _LoginScreenState extends State<LoginScreen> with SingleTickerProviderStat
                                     'v$_appVersion',
                                     style: TextStyle(color: Colors.grey.shade600, fontSize: 12, fontWeight: FontWeight.bold, letterSpacing: 1.0),
                                   ),
-                                  if (_updateCheckCompleted && _frontendUpdate == null && _backendUpdate == null) ...[
+                                  if (_localServerSplitBrainBackendVersion != null) ...[
+                                    const SizedBox(width: 6),
+                                    Icon(Icons.warning_amber_rounded, size: 14, color: Colors.amber.shade800),
+                                    const SizedBox(width: 2),
+                                    Text(
+                                      'SERVIDOR v$_localServerSplitBrainBackendVersion',
+                                      style: TextStyle(color: Colors.amber.shade900, fontSize: 10, fontWeight: FontWeight.bold),
+                                    ),
+                                  ] else if (_updateCheckCompleted && _frontendUpdate == null && _backendUpdate == null) ...[
                                     const SizedBox(width: 6),
                                     const Icon(Icons.cloud_done_rounded, size: 14, color: Color(0xFF10B981)),
                                     const SizedBox(width: 2),

@@ -1066,6 +1066,51 @@ String extractVersionFromZipPath(String zipPath) {
   return match.group(1)!.replaceAll(RegExp(r'\.$'), '');
 }
 
+/// Resuelve la ruta exacta a `php.exe` leyendo la versión activa configurada en
+/// `<laragonRoot>\usr\laragon.ini` (sección `[php]` -> `Version=...`), garantizando
+/// usar exactamente el mismo binario PHP que Apache/Laragon (ej. `php-8.3.21-nts`).
+String? resolvePhpFromLaragonIni(String laragonRoot) {
+  try {
+    final iniFile = File(p.join(laragonRoot, 'usr', 'laragon.ini'));
+    if (!iniFile.existsSync()) return null;
+
+    String currentSection = '';
+    String? phpVersionDir;
+    for (final rawLine in iniFile.readAsLinesSync()) {
+      final line = rawLine.trim();
+      if (line.isEmpty || line.startsWith(';') || line.startsWith('#')) {
+        continue;
+      }
+      if (line.startsWith('[') && line.endsWith(']')) {
+        currentSection = line.toLowerCase();
+        continue;
+      }
+      if (currentSection == '[php]') {
+        final eqIdx = line.indexOf('=');
+        if (eqIdx > 0) {
+          final key = line.substring(0, eqIdx).trim().toLowerCase();
+          if (key == 'version') {
+            final val = line.substring(eqIdx + 1).trim();
+            if (val.isNotEmpty) {
+              phpVersionDir = val;
+              break;
+            }
+          }
+        }
+      }
+    }
+
+    if (phpVersionDir != null && phpVersionDir.isNotEmpty) {
+      final candidate =
+          File(p.join(laragonRoot, 'bin', 'php', phpVersionDir, 'php.exe'));
+      if (candidate.existsSync()) {
+        return candidate.path;
+      }
+    }
+  } catch (_) {}
+  return null;
+}
+
 /// Runner inyectable de procesos del sistema para permitir pruebas deterministas
 /// del ciclo de suspensión y restauración de servicios en segundo plano.
 typedef OtaProcessRunner = ProcessResult Function(

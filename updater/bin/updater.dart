@@ -109,20 +109,15 @@ void main(List<String> args) async {
   final Map<String, String> phpEnv = {};
 
   if (component == 'backend') {
-    try {
-      final whereResult =
-          Process.runSync('where.exe', ['php'], runInShell: false);
-      if (whereResult.exitCode == 0) {
-        final found =
-            whereResult.stdout.toString().trim().split('\n').first.trim();
-        if (found.isNotEmpty && File(found).existsSync()) {
-          phpExe = found;
-          phpDir = p.dirname(found);
-          log.log('PHP encontrado via where.exe: $phpExe');
-        }
-      }
-    } catch (_) {}
+    // 1. Priorizar la versión activa de PHP configurada en C:\laragon\usr\laragon.ini
+    final iniPhp = resolvePhpFromLaragonIni(r'C:\laragon');
+    if (iniPhp != null) {
+      phpExe = iniPhp;
+      phpDir = p.dirname(iniPhp);
+      log.log('PHP detectado desde laragon.ini: $phpExe');
+    }
 
+    // 2. Fallback a carpetas instaladas en C:\laragon\bin\php\*
     if (phpDir.isEmpty) {
       final laragonPhpBase = Directory(r'C:\laragon\bin\php');
       if (laragonPhpBase.existsSync()) {
@@ -145,6 +140,23 @@ void main(List<String> args) async {
           log.log('Advertencia buscando Laragon PHP: $e');
         }
       }
+    }
+
+    // 3. Fallback a where.exe en PATH del sistema
+    if (phpDir.isEmpty) {
+      try {
+        final whereResult =
+            Process.runSync('where.exe', ['php'], runInShell: false);
+        if (whereResult.exitCode == 0) {
+          final found =
+              whereResult.stdout.toString().trim().split('\n').first.trim();
+          if (found.isNotEmpty && File(found).existsSync()) {
+            phpExe = found;
+            phpDir = p.dirname(found);
+            log.log('PHP encontrado via where.exe: $phpExe');
+          }
+        }
+      } catch (_) {}
     }
 
     if (phpDir.isEmpty) {

@@ -14,6 +14,10 @@ import '../../data/models/update_info.dart';
 import '../../data/services/update_service.dart';
 
 class UpdateDialog extends StatefulWidget {
+  /// Indica si actualmente hay un `UpdateDialog` montado en pantalla (evita diálogos duplicados
+  /// entre el Auto-Resume de `main.dart` y la guardia Anti-Split-Brain de `LoginScreen`).
+  static bool isDialogActive = false;
+
   final UpdateInfo updateInfo;
   final bool isFullSystemUpdate;
   final bool autoStart;
@@ -48,11 +52,18 @@ class _UpdateDialogState extends State<UpdateDialog> {
   @override
   void initState() {
     super.initState();
+    UpdateDialog.isDialogActive = true;
     if (widget.autoStart) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
         _startUpdate();
       });
     }
+  }
+
+  @override
+  void dispose() {
+    UpdateDialog.isDialogActive = false;
+    super.dispose();
   }
 
   bool get _isFrontend => widget.updateInfo.component == 'frontend';

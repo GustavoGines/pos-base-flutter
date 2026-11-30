@@ -61,6 +61,22 @@ class UpdateCheckResult {
       hasAny && !canAutoUpdate && otaBlockReason == 'lifetime_upgrade_required';
   bool get isFullSystemUpdate =>
       frontendUpdate != null && backendUpdate != null && canAutoUpdate;
+
+  /// Verdadero cuando ESTA computadora es el Servidor Principal local (`!isSecondaryLanTerminal`),
+  /// `/api/version-check` respondió exitosamente y la versión del Backend local es estrictamente
+  /// menor que la versión del Frontend instalado en esta misma máquina (ej. Backend 1.8.5 < App 2.2.2).
+  bool get hasLocalServerSplitBrain =>
+      !isSecondaryLanTerminal &&
+      remoteServerVersionVerified &&
+      currentRemoteBackendVersion.isNotEmpty &&
+      currentRemoteBackendVersion != '0.0.0' &&
+      currentFrontendVersion.isNotEmpty &&
+      UpdateService.compareSemver(
+            currentRemoteBackendVersion,
+            currentFrontendVersion,
+          ) <
+          0;
+
   bool get hasRemoteBackendPendingNotice =>
       isSecondaryLanTerminal &&
       (waitingForMainServerUpdate || remoteBackendPendingInfo != null);
@@ -217,6 +233,43 @@ class UpdateService {
 
   static String _normalizeChannel(String? raw) {
     return raw?.trim().toLowerCase() == 'beta' ? 'beta' : 'stable';
+  }
+
+  /// Compara dos cadenas SemVer (`MAJOR.MINOR.PATCH`, ignorando prefijo `v` y sufijos `+build`/`-pre`).
+  /// Retorna `< 0` si `a < b`, `0` si son equivalentes o alguna no es SemVer válida, y `> 0` si `a > b`.
+  static int compareSemver(String a, String b) {
+    List<int>? parseCore(String raw) {
+      var clean = raw.trim();
+      if (clean.startsWith('v') || clean.startsWith('V')) {
+        clean = clean.substring(1).trim();
+      }
+      final plusIdx = clean.indexOf('+');
+      if (plusIdx >= 0) clean = clean.substring(0, plusIdx);
+      final dashIdx = clean.indexOf('-');
+      if (dashIdx >= 0) clean = clean.substring(0, dashIdx);
+      if (clean.isEmpty) return null;
+      final parts = clean.split('.');
+      if (parts.length < 2) return null;
+      final nums = <int>[];
+      for (var i = 0; i < 3; i++) {
+        if (i < parts.length) {
+          final n = int.tryParse(parts[i].trim());
+          if (n == null || n < 0) return null;
+          nums.add(n);
+        } else {
+          nums.add(0);
+        }
+      }
+      return nums;
+    }
+
+    final va = parseCore(a);
+    final vb = parseCore(b);
+    if (va == null || vb == null) return 0;
+    for (var i = 0; i < 3; i++) {
+      if (va[i] != vb[i]) return va[i].compareTo(vb[i]);
+    }
+    return 0;
   }
 
   Future<http.Response> _httpGet(

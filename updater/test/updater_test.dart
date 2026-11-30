@@ -577,5 +577,29 @@ void main() {
         expect(callsOnBatFail, contains('schtasks /run /tn $task'));
       }
     });
+
+    test(
+        'resolvePhpFromLaragonIni prioriza exactamente la version activa en laragon.ini (ej. php-8.3.21-nts)',
+        () {
+      final usrDir = Directory(p.join(tempDir.path, 'usr'))
+        ..createSync(recursive: true);
+      final php21Dir = Directory(
+          p.join(tempDir.path, 'bin', 'php', 'php-8.3.21-nts-Win32-vs16-x64'))
+        ..createSync(recursive: true);
+      final php30Dir = Directory(
+          p.join(tempDir.path, 'bin', 'php', 'php-8.3.30-Win32-vs16-x64'))
+        ..createSync(recursive: true);
+
+      final expectedPhp = File(p.join(php21Dir.path, 'php.exe'))
+        ..writeAsStringSync('stub');
+      File(p.join(php30Dir.path, 'php.exe')).writeAsStringSync('stub');
+
+      File(p.join(usrDir.path, 'laragon.ini')).writeAsStringSync(
+        '[preferences]\r\nRunAtStartup=0\r\n\r\n[php]\r\nVersion=php-8.3.21-nts-Win32-vs16-x64\r\n',
+      );
+
+      final resolved = resolvePhpFromLaragonIni(tempDir.path);
+      expect(resolved, equals(expectedPhp.path));
+    });
   });
 }

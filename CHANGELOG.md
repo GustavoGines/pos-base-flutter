@@ -2,6 +2,10 @@
 Todos los cambios notables de la aplicación de caja (Flutter/Windows/Android) están documentados aquí.
 
 
+## [2.2.2] - 2026-11-30
+### Blindaje Anti-Split-Brain en Actualización Integral de Servidor Local
+- **Sincronización Garantizada App + Servidor (`v1.8.5 -> v2.2.2`):** Guardia activa Anti-Split-Brain en la PC Servidor Principal que impide operar con Base de Datos desfasada tras actualizar el Frontend, conserva el estado pendiente ante cortes de red o cancelación de UAC, dispara automáticamente la Fase 2 de migraciones y tareas en segundo plano, y prioriza la versión exacta de PHP configurada en `laragon.ini` dentro de `updater.exe`.
+
 ## [2.2.1] - 2026-11-26
 ### Bienvenido a Caja4U v2.2.1 — Evolución Integral desde v1.8.5
 - **Nueva Identidad Caja4U • by Dev4U y Mostrador Ágil:** Renovación visual completa de escritorio e íconos, alta rápida de clientes sin DNI obligatorio con búsqueda por teléfono, menú contextual en catálogo, edición veloz de precios e importación Excel mediante arrastrar y soltar.
