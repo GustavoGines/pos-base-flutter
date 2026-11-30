@@ -21,12 +21,16 @@ class UpdateDialog extends StatefulWidget {
   final UpdateInfo updateInfo;
   final bool isFullSystemUpdate;
   final bool autoStart;
+  /// Si no es null, indica que este diálogo está ejecutando automáticamente la Fase 2
+  /// (continuación integral del Servidor Local desde `bridgeFromVersion` hacia `updateInfo.version`).
+  final String? bridgeFromVersion;
 
   const UpdateDialog({
     super.key,
     required this.updateInfo,
     this.isFullSystemUpdate = false,
     this.autoStart = false,
+    this.bridgeFromVersion,
   });
 
   /// Determina si la URL de la API (`pos_api`) apunta a ESTA misma computadora
@@ -53,6 +57,11 @@ class _UpdateDialogState extends State<UpdateDialog> {
   void initState() {
     super.initState();
     UpdateDialog.isDialogActive = true;
+    if (widget.bridgeFromVersion != null &&
+        widget.bridgeFromVersion!.trim().isNotEmpty) {
+      _status =
+          'Finalizando actualización integral del Servidor Local (v${widget.bridgeFromVersion} → v${widget.updateInfo.version})...';
+    }
     if (widget.autoStart) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
         _startUpdate();
@@ -145,29 +154,45 @@ class _UpdateDialogState extends State<UpdateDialog> {
           return;
         }
 
-        // 1. Intentar obtener la ruta real y absoluta directamente desde el backend (API 1.8.3+)
-        try {
-          final sessionToken = prefs.getString('pos_session_token');
-          final response = await http
-              .get(
-                Uri.parse('$currentApiUrl/system/install-path'),
-                headers: {
-                  'Accept': 'application/json',
-                  if (sessionToken != null && sessionToken.isNotEmpty) ...{
-                    'X-Session-Token': sessionToken,
-                    'Authorization': 'Bearer $sessionToken',
+        // 1. Intentar obtener la ruta real y absoluta desde el backend (con hasta 3 reintentos a 500ms
+        //    para tolerar HTTP 500 transitorios de bootstrap/cache/services.php en v1.8.5).
+        final sessionToken = prefs.getString('pos_session_token');
+        for (int attempt = 1; attempt <= 3; attempt++) {
+          try {
+            final response = await http
+                .get(
+                  Uri.parse(
+                    '$currentApiUrl/system/install-path?t=${DateTime.now().millisecondsSinceEpoch}_$attempt',
+                  ),
+                  headers: {
+                    'Accept': 'application/json',
+                    if (sessionToken != null && sessionToken.isNotEmpty) ...{
+                      'X-Session-Token': sessionToken,
+                      'Authorization': 'Bearer $sessionToken',
+                    },
                   },
-                },
-              )
-              .timeout(const Duration(seconds: 4));
+                )
+                .timeout(const Duration(seconds: 4));
 
-          if (response.statusCode == 200) {
-            final data = json.decode(response.body);
-            resolvedBackendPath = data['backend_path'] as String?;
-            debugPrint('[UpdateDialog] Ruta backend (vía API): $resolvedBackendPath');
+            if (response.statusCode == 200) {
+              final data = json.decode(response.body);
+              resolvedBackendPath = data['backend_path'] as String?;
+              debugPrint(
+                  '[UpdateDialog] Ruta backend (vía API, intento $attempt): $resolvedBackendPath');
+              break;
+            }
+            if (response.statusCode >= 500 && attempt < 3) {
+              await Future.delayed(const Duration(milliseconds: 500));
+              continue;
+            }
+            break;
+          } catch (e) {
+            debugPrint(
+                '[UpdateDialog] Intento $attempt consultando API de install-path falló: $e');
+            if (attempt < 3) {
+              await Future.delayed(const Duration(milliseconds: 500));
+            }
           }
-        } catch (e) {
-          debugPrint('[UpdateDialog] Error consultando API de install-path: $e');
         }
 
         // 2. Fallbacks tradicionales si la API falla o estamos offline
@@ -176,6 +201,11 @@ class _UpdateDialogState extends State<UpdateDialog> {
           if (configuredBackendPath != null && configuredBackendPath.isNotEmpty) {
             resolvedBackendPath = configuredBackendPath;
             debugPrint('[UpdateDialog] Ruta backend (manual): $resolvedBackendPath');
+          } else if (Directory(r'C:\laragon\www\Sistema_POS\pos-backend')
+              .existsSync()) {
+            resolvedBackendPath = r'C:\laragon\www\Sistema_POS\pos-backend';
+            debugPrint(
+                '[UpdateDialog] Ruta backend (Laragon canónico): $resolvedBackendPath');
           } else {
             final relPath = p.join(
               File(Platform.resolvedExecutable).parent.parent.path,
@@ -405,23 +435,35 @@ class _UpdateDialogState extends State<UpdateDialog> {
 
         String finalStatus;
         bool success = false;
+        String? failureReason;
         if (!resultFound) {
           finalStatus = '⚠️ Tiempo de espera agotado (20 min).';
         } else {
-          final resultRaw = resultFile.readAsStringSync().trim();
+          final resultRaw = resultFile
+              .readAsStringSync()
+              .replaceAll('\uFEFF', '')
+              .trim();
           if (resultRaw.startsWith('{')) {
             try {
               final data = json.decode(resultRaw);
               success = data['status'] == 'SUCCESS';
+              failureReason = data['reason']?.toString();
             } catch (_) {
               success = false;
             }
           } else {
             success = resultRaw == 'SUCCESS';
           }
-          finalStatus = success
-              ? '✅ Servidor actualizado exitosamente a v${widget.updateInfo.version}.'
-              : '❌ Error durante la actualización. Revisá el log para más detalles.';
+          if (success) {
+            finalStatus =
+                '✅ Servidor actualizado exitosamente a v${widget.updateInfo.version}.';
+          } else if (failureReason == 'UAC_CANCELLED') {
+            finalStatus =
+                '⚠️ Se canceló el permiso de Administrador (UAC). Aceptá el permiso al reintentar para completar la actualización del Servidor Local.';
+          } else {
+            finalStatus =
+                '❌ Error durante la actualización. Revisá el log para más detalles.';
+          }
         }
 
         if (success) {
@@ -448,6 +490,7 @@ class _UpdateDialogState extends State<UpdateDialog> {
           }
 
           await prefs.setString('backend_version', widget.updateInfo.version);
+          await prefs.remove(UpdateService.kPendingBackendOtaTargetPrefKey);
           await _clearPendingState(installPath);
           unawaited(UpdateService().checkUpdate(throwErrors: false));
         }
@@ -461,6 +504,15 @@ class _UpdateDialogState extends State<UpdateDialog> {
             _backendLog = fullLog;
             _showLog = !success; // Auto-expandir log si hay error
           });
+
+          // En modo auto-continuación manos libres (Fase 2), cerrar automáticamente el modal
+          // tras 1.2s de confirmación exitosa para dejar el Login listo sin requerir clic manual.
+          if (success && widget.autoStart) {
+            await Future.delayed(const Duration(milliseconds: 1200));
+            if (mounted && Navigator.of(context).canPop()) {
+              Navigator.of(context).pop(true);
+            }
+          }
         }
       }
     } catch (e) {
@@ -526,10 +578,11 @@ class _UpdateDialogState extends State<UpdateDialog> {
       "  Start-Process -FilePath '${psQ(updaterPath)}' -ArgumentList \$argStr -WorkingDirectory '${psQ(updaterDir)}' -WindowStyle Normal -Verb RunAs -ErrorAction Stop",
       "} catch {",
       "  if ('$componentArg' -eq 'backend') {",
+      "    \$utf8NoBom = New-Object System.Text.UTF8Encoding(\$false)",
       "    \$logTarget = Join-Path '${psQ(targetDir)}' 'updater_log.txt'",
       "    \$resTarget = Join-Path '${psQ(targetDir)}' 'ota_result.txt'",
-      "    Add-Content -LiteralPath \$logTarget -Value '[ERROR] Permiso de Administrador (UAC) cancelado o denegado al iniciar updater.exe.' -Encoding UTF8 -ErrorAction SilentlyContinue",
-      "    Set-Content -LiteralPath \$resTarget -Value '{\"status\":\"FAILED\",\"component\":\"backend\"}' -Encoding UTF8 -ErrorAction SilentlyContinue",
+      "    [System.IO.File]::AppendAllText(\$logTarget, \"[ERROR] Permiso de Administrador (UAC) cancelado o denegado al iniciar updater.exe.`r`n\", \$utf8NoBom)",
+      "    [System.IO.File]::WriteAllText(\$resTarget, '{\"status\":\"FAILED\",\"component\":\"backend\",\"reason\":\"UAC_CANCELLED\"}', \$utf8NoBom)",
       "  }",
       "} finally {",
       "  Remove-Item -LiteralPath \$MyInvocation.MyCommand.Path -Force -ErrorAction SilentlyContinue",
@@ -600,24 +653,36 @@ class _UpdateDialogState extends State<UpdateDialog> {
         : _isFrontend
             ? Icons.monitor
             : Icons.dns_rounded;
-    final String componentLabel = _isFull
-        ? 'Actualización Integral del Sistema'
-        : _isFrontend
-            ? 'App (Frontend)'
-            : 'Servidor (Backend)';
-    final String componentDescription = _isFull
-        ? 'Esta actualización sincronizada actualizará tanto la App como el Servidor. Se descargará la App primero y, tras reiniciarse, se completará la actualización del Servidor automáticamente.'
-        : _isFrontend
-            ? 'Esta actualización reemplaza la aplicación y requiere reinicio.'
-            : 'Esta actualización se aplica en segundo plano al servidor local.';
+    final bool isBridgeContinuation = widget.bridgeFromVersion != null &&
+        widget.bridgeFromVersion!.trim().isNotEmpty;
+    final String componentLabel = isBridgeContinuation
+        ? 'Servidor Local (v${widget.bridgeFromVersion} → v${widget.updateInfo.version})'
+        : _isFull
+            ? 'Actualización Integral del Sistema'
+            : _isFrontend
+                ? 'App (Frontend)'
+                : 'Servidor (Backend)';
+    final String componentDescription = isBridgeContinuation
+        ? 'Finalizando actualización integral del Servidor Local (v${widget.bridgeFromVersion} → v${widget.updateInfo.version}). Se aplicarán automáticamente paquetes, variables .env, migraciones de Base de Datos y tareas en segundo plano.'
+        : _isFull
+            ? 'Esta actualización sincronizada actualizará tanto la App como el Servidor. Se descargará la App primero y, tras reiniciarse, se completará la actualización del Servidor automáticamente.'
+            : _isFrontend
+                ? 'Esta actualización reemplaza la aplicación y requiere reinicio.'
+                : 'Esta actualización se aplica en segundo plano al servidor local.';
 
     return PopScope(
-      canPop: widget.updateInfo.isCritical ? false : !_isDownloading,
+      canPop: (widget.updateInfo.isCritical || isBridgeContinuation)
+          ? (!_isDownloading && !_isComplete ? true : _isComplete)
+          : !_isDownloading,
       child: AppModalShell(
-        title: _isFull
-            ? 'Actualización del Sistema'
-            : 'Actualización Disponible',
-        subtitle: '$componentLabel • Versión ${widget.updateInfo.version}',
+        title: isBridgeContinuation
+            ? 'Finalizando Actualización Integral'
+            : _isFull
+                ? 'Actualización del Sistema'
+                : 'Actualización Disponible',
+        subtitle: isBridgeContinuation
+            ? componentLabel
+            : '$componentLabel • Versión ${widget.updateInfo.version}',
         icon: _isFull ? Icons.system_update_rounded : componentIcon,
         accent: _isFull
             ? AppModalAccent.indigo

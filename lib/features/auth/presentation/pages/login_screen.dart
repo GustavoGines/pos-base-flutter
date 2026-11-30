@@ -40,6 +40,8 @@ class _LoginScreenState extends State<LoginScreen> with SingleTickerProviderStat
   UpdateInfo? _frontendUpdate;
   UpdateInfo? _backendUpdate;
   String? _localServerSplitBrainBackendVersion;
+  bool _autoSyncAttemptFailed = false;
+  String? _remoteMainServerPendingNotice;
   bool _retryingSplitBrainSync = false;
   String _appVersion = '';
   bool _updateCheckCompleted = false;
@@ -110,9 +112,25 @@ class _LoginScreenState extends State<LoginScreen> with SingleTickerProviderStat
       _measureLogoStartDy();
       _bootTransitionCtrl.forward();
       WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (mounted) _keyboardFocus.requestFocus();
+        if (!mounted) return;
+        _keyboardFocus.requestFocus();
+        _maybeAutoStartBackendBridge();
       });
     }
+  }
+
+  /// Lanza automáticamente (100% manos libres, sin clic manual) la Fase 2 del OTA Bridge
+  /// en cuanto la pantalla de Login está activa e interactiva y detecta `backendVersion < appVersion`
+  /// en la PC Servidor Local, protegido por `UpdateService.autoBackendSyncTriggeredThisSession`
+  /// para jamás entrar en bucle infinito si falla internet o el usuario cancela UAC.
+  void _maybeAutoStartBackendBridge() {
+    if (!mounted || AppConfig.isMobile || _waitingForSplash) return;
+    if (_localServerSplitBrainBackendVersion == null) return;
+    if (UpdateService.autoBackendSyncTriggeredThisSession) return;
+    if (UpdateDialog.isDialogActive || _retryingSplitBrainSync) return;
+
+    UpdateService.autoBackendSyncTriggeredThisSession = true;
+    unawaited(_triggerSplitBrainServerUpdate(isAutoContinuation: true));
   }
 
   Future<void> _checkForUpdates() async {
@@ -144,10 +162,34 @@ class _LoginScreenState extends State<LoginScreen> with SingleTickerProviderStat
         return;
       }
 
-      final result = await UpdateService().checkUpdate(throwErrors: true);
+      // throwErrors: false garantiza que si cae internet justo al relanzar la App tras Fase 1,
+      // igual recibimos `hasLocalServerSplitBrain` / `hasRemoteServerBehindApp` desde la LAN/localhost
+      // (y `result.serverChecked == false` impide mostrar falsamente 'AL DÍA').
+      final result = await UpdateService().checkUpdate(throwErrors: false);
       final String? splitBrainVer = result.hasLocalServerSplitBrain
-          ? result.currentRemoteBackendVersion
+          ? (result.currentRemoteBackendVersion.isNotEmpty &&
+                  result.currentRemoteBackendVersion != '0.0.0'
+              ? result.currentRemoteBackendVersion
+              : 'anterior')
           : null;
+
+      String? remotePendingNotice;
+      if (result.isSecondaryLanTerminal &&
+          (result.waitingForMainServerUpdate ||
+              result.hasRemoteServerBehindApp)) {
+        final hostLabel = (result.remoteServerHost != null &&
+                result.remoteServerHost!.trim().isNotEmpty)
+            ? result.remoteServerHost!.trim()
+            : 'PC Servidor Principal';
+        final curRemote = (result.currentRemoteBackendVersion.isNotEmpty &&
+                result.currentRemoteBackendVersion != '0.0.0')
+            ? ' — actual v${result.currentRemoteBackendVersion}'
+            : '';
+        final targetVer = result.waitingMainServerTargetVersion ??
+            (_appVersion.isNotEmpty ? _appVersion : result.currentFrontendVersion);
+        remotePendingNotice =
+            'Esperando que se actualice la PC Servidor Principal ($hostLabel$curRemote) a v$targetVer.';
+      }
 
       if (result.hasAny && !result.canAutoUpdate) {
         if (mounted) {
@@ -155,8 +197,14 @@ class _LoginScreenState extends State<LoginScreen> with SingleTickerProviderStat
             _frontendUpdate = null;
             _backendUpdate = null;
             _localServerSplitBrainBackendVersion = splitBrainVer;
-            _updateCheckCompleted = true;
+            _remoteMainServerPendingNotice = remotePendingNotice;
+            _updateCheckCompleted = result.serverChecked;
           });
+          if (!_waitingForSplash && splitBrainVer != null) {
+            WidgetsBinding.instance.addPostFrameCallback((_) {
+              if (mounted) _maybeAutoStartBackendBridge();
+            });
+          }
         }
         return;
       }
@@ -182,33 +230,14 @@ class _LoginScreenState extends State<LoginScreen> with SingleTickerProviderStat
           _frontendUpdate = result.frontendUpdate;
           _backendUpdate = result.backendUpdate;
           _localServerSplitBrainBackendVersion = splitBrainVer;
-          _updateCheckCompleted = true;
+          _remoteMainServerPendingNotice = remotePendingNotice;
+          _updateCheckCompleted = result.serverChecked;
         });
 
-        // Guardia Anti-Split-Brain en PC Servidor Principal:
-        // Si el Backend local quedó en una versión menor (ej. 1.8.5 < 2.2.2) y main.dart no está
-        // ejecutando ya el diálogo de Fase 2, disparar automáticamente la actualización del Servidor.
-        if (splitBrainVer != null &&
-            result.frontendUpdate == null &&
-            result.backendUpdate != null &&
-            result.backendUpdate!.canAutoUpdate &&
-            !UpdateDialog.isDialogActive &&
-            OtaStartupChecker.check() == null) {
-          final completed = await showDialog<bool>(
-            context: context,
-            barrierDismissible: false,
-            builder: (_) => UpdateDialog(
-              updateInfo: result.backendUpdate!,
-              autoStart: true,
-            ),
-          );
-          if (completed == true && mounted) {
-            OtaStartupChecker.clearState();
-            try {
-              await context.read<SettingsProvider>().loadSettings(isSilent: true);
-            } catch (_) {}
-            await _checkForUpdates();
-          }
+        if (!_waitingForSplash && splitBrainVer != null) {
+          WidgetsBinding.instance.addPostFrameCallback((_) {
+            if (mounted) _maybeAutoStartBackendBridge();
+          });
         }
       } else {
         // El usuario entró rápido y el login ya se destruyó → popup global
@@ -349,55 +378,91 @@ class _LoginScreenState extends State<LoginScreen> with SingleTickerProviderStat
   bool _isSubmitting = false;
   bool _isNavigating = false;
 
-  Future<void> _triggerSplitBrainServerUpdate() async {
+  Future<void> _triggerSplitBrainServerUpdate({
+    bool isAutoContinuation = false,
+  }) async {
     if (_retryingSplitBrainSync || UpdateDialog.isDialogActive) return;
     setState(() {
       _retryingSplitBrainSync = true;
       _errorDetail = null;
     });
     try {
-      final result = await UpdateService().checkUpdate(throwErrors: true);
-      if (!mounted) return;
-      final splitBrainVer = result.hasLocalServerSplitBrain
-          ? result.currentRemoteBackendVersion
-          : null;
-      setState(() {
-        _frontendUpdate = result.canAutoUpdate ? result.frontendUpdate : null;
-        _backendUpdate = result.canAutoUpdate ? result.backendUpdate : null;
-        _localServerSplitBrainBackendVersion = splitBrainVer;
-        _updateCheckCompleted = true;
-      });
+      UpdateInfo? targetBackend =
+          (isAutoContinuation && _backendUpdate != null && _backendUpdate!.canAutoUpdate)
+              ? _backendUpdate
+              : null;
+      String? splitBrainVer = _localServerSplitBrainBackendVersion;
+      String? blockReason;
 
-      if (splitBrainVer == null) {
-        OtaStartupChecker.clearState();
-        return;
+      if (targetBackend == null) {
+        final result = await UpdateService().checkUpdate(throwErrors: true);
+        if (!mounted) return;
+        splitBrainVer = result.hasLocalServerSplitBrain
+            ? (result.currentRemoteBackendVersion.isNotEmpty &&
+                    result.currentRemoteBackendVersion != '0.0.0'
+                ? result.currentRemoteBackendVersion
+                : 'anterior')
+            : null;
+        blockReason = result.otaBlockReason;
+        setState(() {
+          _frontendUpdate = result.canAutoUpdate ? result.frontendUpdate : null;
+          _backendUpdate = result.canAutoUpdate ? result.backendUpdate : null;
+          _localServerSplitBrainBackendVersion = splitBrainVer;
+          _updateCheckCompleted = true;
+        });
+
+        if (splitBrainVer == null) {
+          final prefs = await SharedPreferences.getInstance();
+          await prefs.remove(UpdateService.kPendingBackendOtaTargetPrefKey);
+          OtaStartupChecker.clearState();
+          setState(() => _autoSyncAttemptFailed = false);
+          return;
+        }
+        if (result.backendUpdate != null && result.backendUpdate!.canAutoUpdate) {
+          targetBackend = result.backendUpdate;
+        }
       }
 
-      if (result.backendUpdate != null && result.backendUpdate!.canAutoUpdate) {
+      if (targetBackend != null && mounted) {
         final completed = await showDialog<bool>(
           context: context,
           barrierDismissible: false,
           builder: (_) => UpdateDialog(
-            updateInfo: result.backendUpdate!,
+            updateInfo: targetBackend!,
             autoStart: true,
+            bridgeFromVersion: splitBrainVer,
           ),
         );
         if (completed == true && mounted) {
+          final prefs = await SharedPreferences.getInstance();
+          await prefs.remove(UpdateService.kPendingBackendOtaTargetPrefKey);
           OtaStartupChecker.clearState();
+          setState(() {
+            _autoSyncAttemptFailed = false;
+            _errorDetail = null;
+          });
           try {
             await context.read<SettingsProvider>().loadSettings(isSilent: true);
           } catch (_) {}
           await _checkForUpdates();
+        } else if (mounted) {
+          setState(() {
+            _autoSyncAttemptFailed = true;
+            _errorDetail ??=
+                'La actualización automática del Servidor Local se detuvo o fue cancelada. Tocá "Reintentar actualización del Servidor Local" para completarla.';
+          });
         }
-      } else {
+      } else if (mounted) {
         setState(() {
+          _autoSyncAttemptFailed = true;
           _errorDetail =
-              'No se pudo descargar el paquete del Servidor v$_appVersion (${result.otaBlockReason ?? "sin paquete disponible en este canal"}). Verificá la conexión a internet e intentá nuevamente.';
+              'No se pudo iniciar automáticamente la descarga del Servidor v$_appVersion (${blockReason ?? "paquete aún no disponible"}). Verificá la conexión y tocá "Reintentar actualización del Servidor Local".';
         });
       }
     } catch (e) {
       if (mounted) {
         setState(() {
+          _autoSyncAttemptFailed = true;
           _errorDetail = e.toString().replaceFirst('Exception: ', '');
         });
       }
@@ -890,7 +955,9 @@ class _LoginScreenState extends State<LoginScreen> with SingleTickerProviderStat
                                     ),
                                     onPressed: _retryingSplitBrainSync
                                         ? null
-                                        : _triggerSplitBrainServerUpdate,
+                                        : () => _triggerSplitBrainServerUpdate(
+                                              isAutoContinuation: false,
+                                            ),
                                     icon: _retryingSplitBrainSync
                                         ? const SizedBox(
                                             width: 14,
@@ -903,9 +970,54 @@ class _LoginScreenState extends State<LoginScreen> with SingleTickerProviderStat
                                         : const Icon(Icons.dns_rounded, size: 16),
                                     label: Text(
                                       _retryingSplitBrainSync
-                                          ? 'Conectando...'
-                                          : 'Actualizar Servidor Local',
+                                          ? 'Iniciando actualización...'
+                                          : (_autoSyncAttemptFailed ||
+                                                  UpdateService
+                                                      .autoBackendSyncTriggeredThisSession
+                                              ? 'Reintentar actualización del Servidor Local'
+                                              : 'Actualizar Servidor Local'),
                                       style: const TextStyle(
+                                        fontSize: 12,
+                                        fontWeight: FontWeight.bold,
+                                      ),
+                                    ),
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                          const SizedBox(height: 12),
+                        ] else if (_remoteMainServerPendingNotice != null) ...[
+                          // ── Aviso pasivo en Terminal Secundaria LAN ───
+                          Container(
+                            width: double.infinity,
+                            padding: const EdgeInsets.all(12),
+                            decoration: BoxDecoration(
+                              color: Colors.blue.shade50,
+                              border: Border.all(color: Colors.blue.shade200),
+                              borderRadius: BorderRadius.circular(10),
+                            ),
+                            child: Column(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                Text(
+                                  _remoteMainServerPendingNotice!,
+                                  style: TextStyle(
+                                    color: Colors.blue.shade900,
+                                    fontSize: 12,
+                                    fontWeight: FontWeight.w600,
+                                  ),
+                                  textAlign: TextAlign.center,
+                                ),
+                                const SizedBox(height: 8),
+                                SizedBox(
+                                  width: double.infinity,
+                                  child: OutlinedButton.icon(
+                                    onPressed: _checkForUpdates,
+                                    icon: const Icon(Icons.refresh_rounded, size: 16),
+                                    label: const Text(
+                                      'Volver a comprobar',
+                                      style: TextStyle(
                                         fontSize: 12,
                                         fontWeight: FontWeight.bold,
                                       ),

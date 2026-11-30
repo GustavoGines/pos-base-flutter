@@ -24,6 +24,8 @@ class UpdateCheckResult {
   final String channel;
   final bool serverChecked;
   final String currentFrontendVersion;
+  final String? localBackendVendorHash;
+  final String? pendingBackendOtaTarget;
 
   UpdateCheckResult({
     this.frontendUpdate,
@@ -38,6 +40,8 @@ class UpdateCheckResult {
     this.channel = 'stable',
     this.serverChecked = true,
     this.currentFrontendVersion = '',
+    this.localBackendVendorHash,
+    this.pendingBackendOtaTarget,
   });
 
   bool get hasAny => frontendUpdate != null || backendUpdate != null;
@@ -62,11 +66,47 @@ class UpdateCheckResult {
   bool get isFullSystemUpdate =>
       frontendUpdate != null && backendUpdate != null && canAutoUpdate;
 
-  /// Verdadero cuando ESTA computadora es el Servidor Principal local (`!isSecondaryLanTerminal`),
-  /// `/api/version-check` respondió exitosamente y la versión del Backend local es estrictamente
-  /// menor que la versión del Frontend instalado en esta misma máquina (ej. Backend 1.8.5 < App 2.2.2).
-  bool get hasLocalServerSplitBrain =>
-      !isSecondaryLanTerminal &&
+  /// Verdadero cuando ESTA computadora es el Servidor Principal local (`!isSecondaryLanTerminal`)
+  /// y el Backend local quedó desfasado respecto al Frontend instalado (`backendVersion < appVersion`),
+  /// falta el `vendor_hash` esperado habiendo paquete de Backend disponible, o existe la marca persistida
+  /// `pending_backend_ota_target` tras completar la Fase 1 del OTA.
+  bool get hasLocalServerSplitBrain {
+    if (isSecondaryLanTerminal || currentFrontendVersion.isEmpty) {
+      return false;
+    }
+    if (remoteServerVersionVerified &&
+        currentRemoteBackendVersion.isNotEmpty &&
+        currentRemoteBackendVersion != '0.0.0') {
+      final cmp = UpdateService.compareSemver(
+        currentRemoteBackendVersion,
+        currentFrontendVersion,
+      );
+      if (cmp < 0) return true;
+      if (cmp == 0 &&
+          (localBackendVendorHash == null ||
+              localBackendVendorHash!.trim().isEmpty) &&
+          backendUpdate != null &&
+          (backendUpdate!.vendorHash?.trim().isNotEmpty ?? false)) {
+        return true;
+      }
+    }
+    final pendingTarget = pendingBackendOtaTarget?.trim() ?? '';
+    if (pendingTarget.isNotEmpty &&
+        UpdateService.compareSemver(pendingTarget, currentFrontendVersion) ==
+            0) {
+      if (!remoteServerVersionVerified ||
+          currentRemoteBackendVersion.isEmpty ||
+          currentRemoteBackendVersion == '0.0.0') {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /// Verdadero cuando ESTA computadora es una Terminal Secundaria LAN (`isSecondaryLanTerminal`)
+  /// y el Servidor Principal remoto aún está en una versión menor a la App local (`1.8.5 < 2.2.3`).
+  bool get hasRemoteServerBehindApp =>
+      isSecondaryLanTerminal &&
       remoteServerVersionVerified &&
       currentRemoteBackendVersion.isNotEmpty &&
       currentRemoteBackendVersion != '0.0.0' &&
@@ -145,8 +185,35 @@ class UpdateService {
       }
       return false;
     } catch (_) {
-      return true;
+      return hasLocalBackendInstallation();
     }
+  }
+
+  /// Clave en `SharedPreferences` que registra la versión destino cuando la Fase 1 (Frontend)
+  /// acaba de completarse y aún resta sincronizar la Fase 2 (Backend) en el Servidor Local.
+  static const String kPendingBackendOtaTargetPrefKey =
+      'pending_backend_ota_target';
+
+  /// Guardia en memoria de la sesión actual para garantizar que la auto-continuación manos libres
+  /// de Fase 2 (Backend) se dispare automáticamente como máximo 1 sola vez por sesión (evita loops).
+  static bool autoBackendSyncTriggeredThisSession = false;
+
+  /// Verifica si existe físicamente una instalación local de `pos-backend` (`artisan`) en este equipo,
+  /// revisando `flutter.backend_install_path` y la ruta canónica de Laragon.
+  static bool hasLocalBackendInstallation([SharedPreferences? prefs]) {
+    if (kIsWeb || !Platform.isWindows) return false;
+    try {
+      final configured = prefs?.getString('backend_install_path')?.trim() ?? '';
+      if (configured.isNotEmpty &&
+          File('$configured\\artisan').existsSync()) {
+        return true;
+      }
+      if (File(r'C:\laragon\www\Sistema_POS\pos-backend\artisan')
+          .existsSync()) {
+        return true;
+      }
+    } catch (_) {}
+    return false;
   }
 
   /// Notificador global reactivo para mostrar la alerta en la barra de navegación.
@@ -205,6 +272,7 @@ class UpdateService {
     isCheckingNotifier.value = false;
     isSwitchingChannelNotifier.value = false;
     dismissedUpgradeVersionNotifier.value = null;
+    autoBackendSyncTriggeredThisSession = false;
   }
 
   Future<bool> _resolveIsLocalMachine(
@@ -422,6 +490,8 @@ class UpdateService {
     bool isSecondaryLanTerminal = false;
     bool anyServerCheckSucceeded = false;
     String resolvedFrontendVersion = '';
+    String? localBackendVendorHash;
+    String? pendingBackendOtaTarget;
     final serverTimeout =
         throwErrors ? const Duration(minutes: 4) : const Duration(seconds: 45);
 
@@ -449,53 +519,90 @@ class UpdateService {
       }
 
       // 0. Obtener versión REAL del backend local (Single Source of Truth).
-      // IMPORTANTE: si /version-check falla (timeout, URL incorrecta, etc.)
-      // usamos '0.0.0' como fallback —nunca el valor cacheado en SharedPrefs—
-      // para evitar que un entorno cambiado bloquee silenciosamente la detección.
-      String? localBackendVendorHash;
-      try {
-        final localBackendUri = Uri.parse(
-          '$currentApiUrl/version-check?t=${DateTime.now().millisecondsSinceEpoch}',
-        );
-        final localResponse = await _httpGet(
-          localBackendUri,
-          timeout: const Duration(seconds: 5),
-        );
-        if (localResponse.statusCode == 200) {
-          final localData = json.decode(localResponse.body);
-          currentBackendVersion = localData['version'] ?? '0.0.0';
-          localBackendVendorHash = localData['vendor_hash']?.toString();
-          localVersionCheckSucceeded = true;
-        } else {
-          // Si el servidor responde pero hay error (500, 404), usamos 0.0.0 para permitir que el OTA lo repare.
-          currentBackendVersion = '0.0.0';
+      // IMPORTANTE: si /version-check devuelve un HTTP 500 aislado de ~100ms (ej. race condition
+      // de SistemaPOS_Schedule sobre bootstrap/cache/services.php en v1.8.5), reintentamos hasta
+      // 3 veces con pausa de 500ms para no abortar jamás el auto-disparo del OTA Bridge.
+      pendingBackendOtaTarget =
+          prefs.getString(kPendingBackendOtaTargetPrefKey)?.trim();
+      final Duration retryPause = _testHttpClient != null
+          ? const Duration(milliseconds: 5)
+          : const Duration(milliseconds: 500);
+
+      Object? lastVersionCheckError;
+      bool lastErrorWasTimeout = false;
+      for (int attempt = 1; attempt <= 3; attempt++) {
+        try {
+          final localBackendUri = Uri.parse(
+            '$currentApiUrl/version-check?t=${DateTime.now().millisecondsSinceEpoch}_$attempt',
+          );
+          final localResponse = await _httpGet(
+            localBackendUri,
+            timeout: const Duration(seconds: 5),
+          );
+          if (localResponse.statusCode == 200) {
+            final localData = json.decode(localResponse.body);
+            currentBackendVersion = localData['version']?.toString() ?? '0.0.0';
+            localBackendVendorHash = localData['vendor_hash']?.toString();
+            localVersionCheckSucceeded = true;
+            lastVersionCheckError = null;
+            break;
+          } else if (localResponse.statusCode >= 500 && attempt < 3) {
+            await Future<void>.delayed(retryPause);
+            continue;
+          } else {
+            // Si tras los reintentos sigue devolviendo 500 o 404, usamos 0.0.0 para que el OTA lo repare.
+            currentBackendVersion = '0.0.0';
+            lastVersionCheckError = null;
+            break;
+          }
+        } on TimeoutException catch (te) {
+          lastVersionCheckError = te;
+          lastErrorWasTimeout = true;
+          if (attempt < 3) {
+            await Future<void>.delayed(retryPause);
+            continue;
+          }
+        } catch (e) {
+          lastVersionCheckError = e;
+          lastErrorWasTimeout = false;
+          if (attempt < 3) {
+            await Future<void>.delayed(retryPause);
+            continue;
+          }
         }
-      } on TimeoutException {
-        // Laragon o el servidor principal en LAN no respondió a tiempo
-        if (throwErrors) {
-          final hostSuffix =
-              (remoteServerHost != null && remoteServerHost.trim().isNotEmpty)
-                  ? ' (${remoteServerHost.trim()})'
-                  : '';
+      }
+
+      if (lastVersionCheckError != null && throwErrors) {
+        final hostSuffix =
+            (remoteServerHost != null && remoteServerHost.trim().isNotEmpty)
+                ? ' (${remoteServerHost.trim()})'
+                : '';
+        if (lastErrorWasTimeout) {
           throw Exception(
             isSecondaryLanTerminal
                 ? 'El servidor principal$hostSuffix está apagado o iniciando (Timeout).'
                 : 'El servidor local está apagado o iniciando (Timeout).',
           );
         }
-      } catch (e) {
-        // Conexión rechazada (SocketException), etc.
-        if (throwErrors) {
-          final hostSuffix =
-              (remoteServerHost != null && remoteServerHost.trim().isNotEmpty)
-                  ? ' (${remoteServerHost.trim()})'
-                  : '';
-          throw Exception(
-            isSecondaryLanTerminal
-                ? 'El servidor principal$hostSuffix está apagado o inaccesible.'
-                : 'El servidor local está apagado o inaccesible.',
-          );
-        }
+        throw Exception(
+          isSecondaryLanTerminal
+              ? 'El servidor principal$hostSuffix está apagado o inaccesible.'
+              : 'El servidor local está apagado o inaccesible.',
+        );
+      }
+
+      // Si el servidor local ya confirmó estar en >= appVersion, limpiar marca pendiente de Fase 2
+      if (!isSecondaryLanTerminal &&
+          localVersionCheckSucceeded &&
+          currentBackendVersion.isNotEmpty &&
+          currentBackendVersion != '0.0.0' &&
+          compareSemver(currentBackendVersion, currentFrontendVersion) >= 0 &&
+          pendingBackendOtaTarget != null &&
+          pendingBackendOtaTarget.isNotEmpty) {
+        try {
+          await prefs.remove(kPendingBackendOtaTargetPrefKey);
+          pendingBackendOtaTarget = null;
+        } catch (_) {}
       }
 
       if (myGen != _checkGeneration) {
@@ -639,6 +746,8 @@ class UpdateService {
       channel: updateChannel,
       serverChecked: anyServerCheckSucceeded,
       currentFrontendVersion: resolvedFrontendVersion,
+      localBackendVendorHash: localBackendVendorHash,
+      pendingBackendOtaTarget: pendingBackendOtaTarget,
     );
 
     if (anyServerCheckSucceeded) {

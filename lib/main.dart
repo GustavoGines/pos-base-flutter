@@ -696,7 +696,7 @@ class _AppBootstrapState extends State<AppBootstrap> {
 
       // 🔁 RESCUE TRIGGER OTA 🔁
       if (AppConfig.isMobile) {
-        const currentAppVersion = '2.2.2';
+        const currentAppVersion = '2.2.3';
         const rescueSecret = 'pos-rescue-2026-GGLabs';
         final lastVersion = prefs.getString('app_version') ?? '1.0.0';
         if (lastVersion != currentAppVersion) {
@@ -1357,6 +1357,41 @@ class _MainAppState extends State<MainApp> {
       debugPrint('Error al cargar turno inicial');
     }
 
+    // Procesar ota_result.txt ANTES de montar LoginScreen para eliminar cualquier condición
+    // de carrera: en la PC Servidor Principal, si acaba de completarse Fase 1 (frontend),
+    // registramos pending_backend_ota_target en SharedPreferences y limpiamos ota_result.txt
+    // para que LoginScreen dispare automáticamente (manos libres) la Fase 2 en el primer frame.
+    OtaStartupResult? deferredOtaDialogResult;
+    if (!isMobilePlatform && Platform.isWindows) {
+      final startupOta = OtaStartupChecker.check();
+      if (startupOta != null) {
+        if (startupOta.success && startupOta.component == 'frontend') {
+          bool isLocalServer = true;
+          try {
+            isLocalServer =
+                await UpdateDialog.doesApiUrlPointToThisMachine(currentUrl);
+          } catch (_) {}
+          if (isLocalServer) {
+            final targetVer = startupOta.version.trim().isNotEmpty &&
+                    startupOta.version != 'desconocida'
+                ? startupOta.version.trim()
+                : '2.2.3';
+            await prefs.setString(
+              UpdateService.kPendingBackendOtaTargetPrefKey,
+              targetVer,
+            );
+            OtaStartupChecker.clearState();
+          } else {
+            OtaStartupChecker.clearState();
+            deferredOtaDialogResult = startupOta;
+          }
+        } else {
+          OtaStartupChecker.clearState();
+          deferredOtaDialogResult = startupOta;
+        }
+      }
+    }
+
     if (mounted) {
       setState(() {
         _isInitializing = false;
@@ -1367,90 +1402,28 @@ class _MainAppState extends State<MainApp> {
         UpdateService().startPeriodicCheck();
       }
 
-      // ── CHECK DE RESULTADO OTA (Smart Chaining) ──
-      // Si el updater corrió mientras la app estaba cerrada, mostrar el
-      // resultado al usuario. Si fue una actualización exitosa del Frontend,
-      // encadenar automáticamente la actualización del Backend (Auto-Resume).
-      WidgetsBinding.instance.addPostFrameCallback((_) async {
-        final ctx = navigatorKey.currentContext;
-        if (ctx == null || !ctx.mounted) return;
-
-        final otaResult = OtaStartupChecker.check();
-        if (otaResult != null) {
-          // Auto-Resume: si la App se actualizó con éxito, buscar silenciosamente
-          // si el Backend sigue pendiente ANTES de borrar ota_result.txt o mostrar el popup de éxito.
-          if (otaResult.success && otaResult.component == 'frontend') {
-            try {
-              var check = await UpdateService().checkUpdate();
-              if (check.backendUpdate == null && check.hasLocalServerSplitBrain) {
-                await Future.delayed(const Duration(seconds: 2));
-                check = await UpdateService().checkUpdate();
-              }
-              final backendUpdate = check.backendUpdate;
-
-              // Si esta PC es una Caja Secundaria conectada al servidor por red LAN,
-              // no debe auto-disparar la actualización del Backend local.
-              bool isSecondaryLanTerminal = check.isSecondaryLanTerminal;
-              if (backendUpdate != null && !isSecondaryLanTerminal) {
-                try {
-                  final prefs = await _getSafeSharedPreferences();
-                  final apiUrl = prefs.getString('pos_api') ?? AppConfig.kApiBaseUrl;
-                  isSecondaryLanTerminal =
-                      !(await UpdateDialog.doesApiUrlPointToThisMachine(apiUrl));
-                } catch (_) {}
-              }
-
-              if (backendUpdate != null &&
-                  backendUpdate.canAutoUpdate &&
-                  !isSecondaryLanTerminal &&
-                  ctx.mounted) {
-                // Actualización integral en progreso en la PC Servidor: saltamos el cartel de "App actualizada"
-                // y pasamos directamente a la Fase 2 (Servidor). Solo limpiamos ota_result.txt si Fase 2 completó.
-                final completed = await showDialog<bool>(
-                  context: ctx,
-                  barrierDismissible: false,
-                  builder: (_) => UpdateDialog(
-                    updateInfo: backendUpdate,
-                    autoStart: true,
-                  ),
-                );
-                if (completed == true) {
-                  OtaStartupChecker.clearState();
-                  try {
-                    await settingsProvider.loadSettings(isSilent: true);
-                  } catch (_) {}
-                }
-                AppConfig.navigatorKey.currentState
-                    ?.pushReplacementNamed('/login');
-                return; // Salimos para no mostrar el OtaResultDialog
-              }
-
-              // Si la PC Servidor sigue en Split-Brain (ej. Backend 1.8.5 < App 2.2.2) pero no pudo
-              // iniciar Fase 2 ahora mismo (corte de red o bloqueo temporal), NO mostrar "¡Actualización Exitosa!"
-              // ni borrar ota_result.txt: LoginScreen mostrará la alerta y botón de sincronización del Servidor.
-              if (check.hasLocalServerSplitBrain) {
-                AppConfig.navigatorKey.currentState
-                    ?.pushReplacementNamed('/login');
-                return;
-              }
-            } catch (e) {
-              debugPrint('[OTA Auto-Resume] Error chequeando backend: $e');
-            }
+      if (deferredOtaDialogResult != null) {
+        final otaToShow = deferredOtaDialogResult;
+        Future<void> presentDeferredResult() async {
+          while (mounted && Caja4uStartupSplash.isOverlayActiveNotifier.value) {
+            await Future.delayed(const Duration(milliseconds: 120));
           }
-
-          OtaStartupChecker.clearState();
-          // Si llegamos aquí: o fue actualización de backend, o Caja Secundaria, o ambos ya están al día.
-          if (ctx.mounted) {
+          if (!mounted) return;
+          WidgetsBinding.instance.addPostFrameCallback((_) async {
+            final ctx = navigatorKey.currentContext;
+            if (ctx == null || !ctx.mounted) return;
             await showDialog(
               context: ctx,
-              barrierDismissible: otaResult.success,
-              builder: (_) => OtaResultDialog(result: otaResult),
+              barrierDismissible: otaToShow.success,
+              builder: (_) => OtaResultDialog(result: otaToShow),
             );
-            // Refrescar login por si había badges viejos cacheados
-            AppConfig.navigatorKey.currentState?.pushReplacementNamed('/login');
-          }
+            AppConfig.navigatorKey.currentState
+                ?.pushReplacementNamed('/login');
+          });
         }
-      });
+
+        unawaited(presentDeferredResult());
+      }
     }
   }
 

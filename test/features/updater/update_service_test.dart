@@ -172,8 +172,12 @@ void main() {
 
     test('Polling singleton no duplica timers y falla en silencio cuando está offline', () async {
       int hitCount = 0;
+      int cloudCheckCount = 0;
       final client = MockClient((request) async {
         hitCount++;
+        if (request.url.path.endsWith('/api/check-update')) {
+          cloudCheckCount++;
+        }
         throw const SocketException('Sin conexión');
       });
 
@@ -216,9 +220,12 @@ void main() {
       await Future<void>.delayed(const Duration(milliseconds: 95));
       service.stopPeriodicCheck();
       expect(service.isPeriodicCheckActive, isFalse);
-      // Con intervalo 30ms en ~95ms solo hubo ~2-3 ticks de 1 timer (nunca el doble)
-      expect(hitCount, greaterThanOrEqualTo(1));
-      expect(hitCount, lessThanOrEqualTo(8));
+      // Con intervalo 30ms en ~95ms solo hubo 1 llamada manual + ~2-3 ticks de 1 único timer
+      // (cada ciclo hace 3 intentos en /version-check + 1 en /api/check-update = 4 requests/ciclo)
+      expect(cloudCheckCount, greaterThanOrEqualTo(2));
+      expect(cloudCheckCount, lessThanOrEqualTo(5));
+      expect(hitCount, greaterThanOrEqualTo(4));
+      expect(hitCount, lessThanOrEqualTo(20));
     });
 
     test(
@@ -328,6 +335,96 @@ void main() {
       expect(UpdateService.compareSemver('1.8.5', '2.2.2'), lessThan(0));
       expect(UpdateService.compareSemver('v2.2.2', '2.2.2+15'), equals(0));
       expect(UpdateService.compareSemver('2.3.0', '2.2.9'), greaterThan(0));
+    });
+
+    test(
+        'OTA Bridge v2.2.3: tolera HTTP 500 transitorios en /version-check (hasta 3 intentos), gestiona pending_backend_ota_target y distingue hasRemoteServerBehindApp en Caja Secundaria',
+        () async {
+      SharedPreferences.setMockInitialValues({
+        UpdateService.kPendingBackendOtaTargetPrefKey: '2.2.3',
+      });
+
+      int versionCheckHits = 0;
+      String simulatedLocalBackendVersion = '1.8.5';
+
+      final client = MockClient((request) async {
+        if (request.url.path.endsWith('/version-check')) {
+          versionCheckHits++;
+          // Simula 2 fallos HTTP 500 transitorios de bootstrap/cache/services.php en v1.8.5 seguidos de 200 OK
+          if (versionCheckHits <= 2) {
+            return http.Response('Internal Server Error', 500);
+          }
+          return http.Response(
+            jsonEncode({
+              'version': simulatedLocalBackendVersion,
+              if (simulatedLocalBackendVersion == '2.2.3')
+                'vendor_hash':
+                    '0943abb386f80aa023c9f713e6f5943456ea95af5183c502495b3b2efcdf490d',
+            }),
+            200,
+          );
+        }
+        return http.Response(
+          jsonEncode({
+            'success': true,
+            'update_available': simulatedLocalBackendVersion != '2.2.3',
+            'data': simulatedLocalBackendVersion != '2.2.3'
+                ? {
+                    'version': '2.2.3',
+                    'download_url':
+                        'https://example.com/update_backend_v2.2.3.zip',
+                    'changelog': 'Puente manos libres',
+                    'is_critical': false,
+                    'can_auto_update': true,
+                  }
+                : null,
+          }),
+          200,
+        );
+      });
+
+      final service = UpdateService();
+      service.configureForTesting(
+        httpClient: client,
+        frontendVersionProvider: () async => '2.2.3',
+        isLocalMachineChecker: (_) async => true,
+        forceAllowInDebug: true,
+      );
+
+      // 1. Recupera en el 3er intento tras dos HTTP 500 y detecta Split-Brain local + paquete listo
+      final resSplit = await service.checkUpdate(throwErrors: true);
+      expect(versionCheckHits, equals(3));
+      expect(resSplit.remoteServerVersionVerified, isTrue);
+      expect(resSplit.currentRemoteBackendVersion, equals('1.8.5'));
+      expect(resSplit.hasLocalServerSplitBrain, isTrue);
+      expect(resSplit.backendUpdate?.canAutoUpdate, isTrue);
+
+      // 2. En Caja Secundaria LAN contra servidor aún en 1.8.5 -> marca hasRemoteServerBehindApp (pasivo), nunca Split-Brain local
+      service.configureForTesting(
+        httpClient: client,
+        frontendVersionProvider: () async => '2.2.3',
+        isLocalMachineChecker: (_) async => false,
+        forceAllowInDebug: true,
+      );
+      final resSecondary = await service.checkUpdate(throwErrors: true);
+      expect(resSecondary.hasLocalServerSplitBrain, isFalse);
+      expect(resSecondary.hasRemoteServerBehindApp, isTrue);
+
+      // 3. Una vez que el Servidor Local sube a 2.2.3, limpia automáticamente pending_backend_ota_target
+      simulatedLocalBackendVersion = '2.2.3';
+      service.configureForTesting(
+        httpClient: client,
+        frontendVersionProvider: () async => '2.2.3',
+        isLocalMachineChecker: (_) async => true,
+        forceAllowInDebug: true,
+      );
+      final resSynced = await service.checkUpdate(throwErrors: true);
+      expect(resSynced.hasLocalServerSplitBrain, isFalse);
+      final prefs = await SharedPreferences.getInstance();
+      expect(
+        prefs.getString(UpdateService.kPendingBackendOtaTargetPrefKey),
+        isNull,
+      );
     });
   });
 
