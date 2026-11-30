@@ -333,16 +333,34 @@ void main(List<String> args) async {
         forceFlush: true);
     exit(backendSuccess ? 0 : 1);
   } else if (component == 'frontend') {
-    // FRONTEND: Espera hasta 5s de cierre limpio; si quedan instancias abiertas de Sistema_POS.exe
-    // bloqueando binarios/DLLs, ejecuta taskkill /F /IM Sistema_POS.exe y espera 1s para liberar handles.
-    log.log('Verificando cierre de instancias de Sistema_POS.exe...');
+    // FRONTEND: Espera pura en dart:io (sin invocar taskkill ni shells externos para mantener
+    // reputación limpia ante Windows Defender / SmartScreen).
+    log.log('Esperando a que Sistema_POS.exe libere el lock de archivo...');
     final exeFile = File(p.join(targetDir, 'Sistema_POS.exe'));
-    await ensureFrontendProcessStopped(
-      exeFile: exeFile,
-      log: log,
-    );
+    bool isLocked = true;
+    int retries = 0;
+    while (isLocked && retries < 20) {
+      try {
+        if (exeFile.existsSync()) {
+          final f = exeFile.openSync(mode: FileMode.append);
+          f.closeSync();
+        }
+        isLocked = false;
+        log.log('Archivo desbloqueado tras $retries segundo(s).');
+      } catch (_) {
+        await Future.delayed(const Duration(seconds: 1));
+        retries++;
+        if (retries % 5 == 0) {
+          log.log('Aún esperando liberación del exe... ($retries/20 seg)');
+        }
+      }
+    }
+    if (isLocked) {
+      log.log(
+          'Advertencia: El exe sigue bloqueado después de 20s — intentando de todas formas.');
+    }
 
-    // Limpiar basura .bak-* / .ota_bak_* de actualizaciones anteriores antes de extraer
+    // Limpiar basura .bak-* / .ota_bak_* de actualizaciones anteriores con dart:io puro
     cleanupResidualOtaBackupFiles(targetDir, log: log);
 
     log.log('Iniciando lectura del directorio central del ZIP...');
@@ -414,7 +432,10 @@ void main(List<String> args) async {
           '${stats.filesSkipped} archivos no pudieron extraerse en frontend.');
     }
 
-    // 1. Poda de archivos obsoletos, limpieza de residuales .bak-* y guardado de manifiesto
+    // 1. Poda de archivos obsoletos, limpieza de residuales .bak-* (dart:io puro) y guardado de manifiesto.
+    // NOTA DE REPUTACIÓN AV: No invocar `powershell -ExecutionPolicy Bypass ... Unblock-File` porque
+    // `File.writeAsBytesSync()` desde código nativo jamás escribe el flujo ADS `:Zone.Identifier` (MotW),
+    // y lanzar PowerShell con `-ExecutionPolicy Bypass` desde un .exe no firmado penaliza heurísticas ML.
     final String? manifestChannel =
         extractChannelFromManifestBytes(stats.newManifestBytes);
     if (extractionOk) {
@@ -426,37 +447,10 @@ void main(List<String> args) async {
       cleanupResidualOtaBackupFiles(targetDir, log: log);
     }
 
-    // 2. Desbloquear Mark-of-the-Web (SmartScreen) solo si se escribieron binarios (.exe / .dll)
-    if (stats.wroteBinaries) {
-      log.log(
-          'Ejecutando Unblock-File para remover Mark-of-the-Web (SmartScreen)...');
-      try {
-        final unblockResult = Process.runSync('powershell', [
-          '-NoProfile',
-          '-NonInteractive',
-          '-ExecutionPolicy',
-          'Bypass',
-          '-Command',
-          'Get-ChildItem -LiteralPath "$targetDir" -Recurse | Unblock-File -ErrorAction SilentlyContinue',
-        ]);
-        if (unblockResult.exitCode == 0) {
-          log.log('Unblock-File ejecutado correctamente.');
-        } else {
-          log.log(
-              'Unblock-File retornó código ${unblockResult.exitCode} (normal si no había streams).');
-        }
-      } catch (e) {
-        log.log('Advertencia: No se pudo ejecutar Unblock-File: $e');
-      }
-    } else {
-      log.log(
-          'No se escribieron binarios nuevos (.exe/.dll) — Unblock-File omitido.');
-    }
-
-    // 3. Reconciliar preferencias locales y actualizar accesos directos
+    // 2. Reconciliar preferencias locales y actualizar accesos directos
     _migrateBrandingAndPrefs(targetDir, log);
 
-    // 4. Eliminar ZIP
+    // 3. Eliminar ZIP
     try {
       zipFile.deleteSync();
       log.log('ZIP temporal eliminado.');
@@ -464,7 +458,7 @@ void main(List<String> args) async {
       log.log('No se pudo eliminar el ZIP: $e');
     }
 
-    // 5. Escribir resultado ANTES de relanzar la app (incluyendo canal si vino en el manifiesto)
+    // 4. Escribir resultado ANTES de relanzar la app (incluyendo canal si vino en el manifiesto)
     log.writeResult(extractionOk);
     _writeOtaResult(
       targetDir,
@@ -474,14 +468,40 @@ void main(List<String> args) async {
       channel: manifestChannel,
     );
 
-    // 6. Relanzar Sistema_POS.exe des-elevado vía explorer.exe (con fallback directo garantizado)
+    // 5. Relanzar la app de forma nativa con dart:io puro (mismo flujo limpio de v2.2.3,
+    //    sin invocar powershell.exe ni explorer.exe para evitar falsos positivos ML en Windows Defender):
     final exePath = p.join(targetDir, 'Sistema_POS.exe');
     if (File(exePath).existsSync()) {
-      await relaunchFrontendDeElevated(
-        exePath: exePath,
-        targetDir: targetDir,
-        log: log,
-      );
+      log.log('Relanzando Sistema_POS.exe...', forceFlush: true);
+      bool relaunched = false;
+      for (int attempt = 1; attempt <= 4; attempt++) {
+        try {
+          await Process.start(
+            exePath,
+            const <String>[],
+            workingDirectory: targetDir,
+            mode: ProcessStartMode.detached,
+            runInShell: false,
+          );
+          relaunched = true;
+          log.log(
+            'Sistema_POS.exe relanzado exitosamente (intento $attempt).',
+            forceFlush: true,
+          );
+          break;
+        } catch (e) {
+          log.log(
+            'Intento $attempt de relanzar Sistema_POS.exe falló: $e',
+            forceFlush: true,
+          );
+        }
+        if (attempt < 4) {
+          await Future.delayed(Duration(seconds: attempt));
+        }
+      }
+      if (!relaunched) {
+        log.err('No se pudo relanzar Sistema_POS.exe tras 4 intentos.');
+      }
     } else {
       log.err(
           'No se encontró $exePath — el exe no fue extraído correctamente.');

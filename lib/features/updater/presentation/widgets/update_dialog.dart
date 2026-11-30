@@ -303,12 +303,19 @@ class _UpdateDialogState extends State<UpdateDialog> {
 
       debugPrint('[UpdateDialog] targetDir para $componentArg: $targetDir');
 
-      // Modo debug/desarrollo: no hay updater.exe → simular OK
+      // Verificar que updater.exe exista físicamente en el directorio de instalación antes de continuar
       if (!File(updaterPath).existsSync()) {
+        try {
+          final downloadedFile = File(zipPath);
+          if (downloadedFile.existsSync()) downloadedFile.deleteSync();
+        } catch (_) {}
         if (mounted) {
           setState(() {
             _isDownloading = false;
-            _status = '✅ ¡Test Exitoso! (Updater ignorado en modo Debug)';
+            _isComplete = false;
+            _status =
+                '❌ No se encontró el actualizador (updater.exe) en $installPath.\n'
+                'Verificá que Seguridad de Windows o el antivirus no lo haya bloqueado o puesto en cuarentena.';
           });
         }
         return;
@@ -436,6 +443,7 @@ class _UpdateDialogState extends State<UpdateDialog> {
         String finalStatus;
         bool success = false;
         String? failureReason;
+        String? failureDetail;
         if (!resultFound) {
           finalStatus = '⚠️ Tiempo de espera agotado (20 min).';
         } else {
@@ -448,6 +456,7 @@ class _UpdateDialogState extends State<UpdateDialog> {
               final data = json.decode(resultRaw);
               success = data['status'] == 'SUCCESS';
               failureReason = data['reason']?.toString();
+              failureDetail = data['detail']?.toString().trim();
             } catch (_) {
               success = false;
             }
@@ -460,6 +469,12 @@ class _UpdateDialogState extends State<UpdateDialog> {
           } else if (failureReason == 'UAC_CANCELLED') {
             finalStatus =
                 '⚠️ Se canceló el permiso de Administrador (UAC). Aceptá el permiso al reintentar para completar la actualización del Servidor Local.';
+          } else if (failureReason == 'LAUNCH_ERROR') {
+            final detailMsg = (failureDetail != null && failureDetail.isNotEmpty)
+                ? '\nDetalle: $failureDetail'
+                : '';
+            finalStatus =
+                '❌ No se pudo iniciar updater.exe para actualizar el Servidor Local.$detailMsg';
           } else {
             finalStatus =
                 '❌ Error durante la actualización. Revisá el log para más detalles.';
@@ -577,16 +592,43 @@ class _UpdateDialogState extends State<UpdateDialog> {
 
     final String ps1Content = [
       '# OTA Launcher — Elevado con UAC (Frontend y Backend), consola visible con QuickEdit desactivado por FFI',
+      "\$updaterFile = '${psQ(updaterPath)}'",
+      "\$utf8NoBom = New-Object System.Text.UTF8Encoding(\$false)",
+      "\$logTarget = Join-Path '${psQ(targetDir)}' 'updater_log.txt'",
+      "\$resTarget = Join-Path '${psQ(targetDir)}' 'ota_result.txt'",
+      "if (-not (Test-Path -LiteralPath \$updaterFile)) {",
+      "  \$missingMsg = \"updater.exe no se encontró en el directorio de instalación (\$updaterFile).\"",
+      "  try {",
+      "    [System.IO.File]::AppendAllText(\$logTarget, \"[ERROR] \$missingMsg`r`n\", \$utf8NoBom)",
+      "    if ('$componentArg' -eq 'backend') {",
+      "      \$missingJson = @{ status = 'FAILED'; component = 'backend'; reason = 'LAUNCH_ERROR'; detail = \$missingMsg } | ConvertTo-Json -Compress",
+      "      [System.IO.File]::WriteAllText(\$resTarget, \$missingJson, \$utf8NoBom)",
+      "    }",
+      "  } catch {}",
+      "  Remove-Item -LiteralPath \$MyInvocation.MyCommand.Path -Force -ErrorAction SilentlyContinue",
+      "  exit 1",
+      "}",
       "\$argStr = '--component=$componentArg \"--target-dir=${psQ(targetDir)}\" \"--zip-path=${psQ(zipPath)}\"'",
       "try {",
-      "  Start-Process -FilePath '${psQ(updaterPath)}' -ArgumentList \$argStr -WorkingDirectory '${psQ(updaterDir)}' -WindowStyle Normal -Verb RunAs -ErrorAction Stop",
+      "  Start-Process -FilePath \$updaterFile -ArgumentList \$argStr -WorkingDirectory '${psQ(updaterDir)}' -WindowStyle Normal -Verb RunAs -ErrorAction Stop",
       "} catch {",
+      "  \$win32Code = \$null",
+      "  if (\$_.Exception.InnerException -and \$_.Exception.InnerException.PSObject.Properties['NativeErrorCode']) {",
+      "    \$win32Code = \$_.Exception.InnerException.NativeErrorCode",
+      "  } elseif (\$_.Exception.PSObject.Properties['NativeErrorCode']) {",
+      "    \$win32Code = \$_.Exception.NativeErrorCode",
+      "  }",
+      "  \$errMsg = \$_.Exception.Message",
       "  if ('$componentArg' -eq 'backend') {",
-      "    \$utf8NoBom = New-Object System.Text.UTF8Encoding(\$false)",
-      "    \$logTarget = Join-Path '${psQ(targetDir)}' 'updater_log.txt'",
-      "    \$resTarget = Join-Path '${psQ(targetDir)}' 'ota_result.txt'",
-      "    [System.IO.File]::AppendAllText(\$logTarget, \"[ERROR] Permiso de Administrador (UAC) cancelado o denegado al iniciar updater.exe.`r`n\", \$utf8NoBom)",
-      "    [System.IO.File]::WriteAllText(\$resTarget, '{\"status\":\"FAILED\",\"component\":\"backend\",\"reason\":\"UAC_CANCELLED\"}', \$utf8NoBom)",
+      "    if (\$win32Code -eq 1223) {",
+      "      [System.IO.File]::AppendAllText(\$logTarget, \"[ERROR] Permiso de Administrador (UAC) cancelado por el usuario (code=1223).`r`n\", \$utf8NoBom)",
+      "      \$uacJson = @{ status = 'FAILED'; component = 'backend'; reason = 'UAC_CANCELLED'; detail = \$errMsg } | ConvertTo-Json -Compress",
+      "      [System.IO.File]::WriteAllText(\$resTarget, \$uacJson, \$utf8NoBom)",
+      "    } else {",
+      "      [System.IO.File]::AppendAllText(\$logTarget, \"[ERROR] No se pudo iniciar updater.exe (code=\$win32Code): \$errMsg`r`n\", \$utf8NoBom)",
+      "      \$errJson = @{ status = 'FAILED'; component = 'backend'; reason = 'LAUNCH_ERROR'; detail = \"(code=\$win32Code) \$errMsg\" } | ConvertTo-Json -Compress",
+      "      [System.IO.File]::WriteAllText(\$resTarget, \$errJson, \$utf8NoBom)",
+      "    }",
       "  }",
       "} finally {",
       "  Remove-Item -LiteralPath \$MyInvocation.MyCommand.Path -Force -ErrorAction SilentlyContinue",

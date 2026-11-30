@@ -2,6 +2,11 @@
 Todos los cambios notables de la aplicación de caja (Flutter/Windows/Android) están documentados aquí.
 
 
+## [2.2.5] - 2026-11-30
+### Reputación Limpia de `updater.exe` ante Windows Defender y Diagnóstico Win32 Exacto en Fase 2
+- **Ejecutable `updater.exe` 100% `dart:io` Puro (Cero Falsos Positivos AV):** Eliminación de invocaciones externas innecesarias (`Unblock-File` con `-ExecutionPolicy Bypass`, `taskkill` y `explorer.exe`) dentro de `updater.exe`, restaurando el relanzamiento nativo limpio de `v2.2.3` y la limpieza de respaldos `.bak-*` en Dart puro verificada con `MpCmdRun.exe` (`0 threats found`).
+- **Diagnóstico Real de Errores de Lanzamiento (`ERROR_CANCELLED 1223` vs `LAUNCH_ERROR`):** El launcher elevado y `UpdateDialog` inspeccionan ahora `NativeErrorCode` y `Test-Path`, reportando cancelación de UAC únicamente cuando el código Win32 es `1223` y exponiendo el detalle exacto ante cualquier otro bloqueo del sistema.
+
 ## [2.2.4] - 2026-11-30
 ### Blindaje Integral del Puente OTA (`v1.8.5 -> v2.2.4`) en AppData, Licencias Legadas y Updater
 - **Reconciliación de Canal y Preferencias (`com.example -> Dev4U\Caja4U`):** Sincronización determinista de `update_channel`, `pos_api` y `backend_install_path` desde instalaciones `v1.8.5` incluso si existía configuración previa en `Dev4U\Caja4U`, más fallback automático `stable -> beta` en Fase 2 cuando el paquete coincide con el Frontend recién instalado.
