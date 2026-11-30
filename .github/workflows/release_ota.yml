@@ -62,24 +62,20 @@ jobs:
       - name: 📦 Instalar dependencias Flutter
         run: flutter pub get
 
-      # ─── 4. COMPILAR APP FLUTTER (Release) ──────────────
-      - name: 🔨 Compilar Sistema POS (Windows Release)
+      # ─── 4. COMPILAR APP FLUTTER + UPDATER C++ MSVC (Release) ──
+      - name: 🔨 Compilar Sistema POS + Updater C++ Win32 (Windows Release)
         run: flutter build windows --release
 
-      # ─── 5. COMPILAR UPDATER ────────────────────────────
-      - name: ⚙️ Compilar Updater.exe (Dart AOT)
-        working-directory: ${{ env.UPDATER_DIR }}
-        run: |
-          dart pub get
-          dart compile exe bin/updater.dart -o updater.exe
-
-      # ─── 6. COPIAR UPDATER AL DIRECTORIO DE RELEASE ─────
-      - name: 📋 Copiar updater.exe al bundle final
+      # ─── 5. VERIFICAR BINARIO NATIVO C++ UPDATER.EXE EN RELEASE ─
+      - name: ✅ Verificar updater.exe nativo C++ en bundle Release
         shell: pwsh
         run: |
-          Copy-Item -Path "${{ env.UPDATER_DIR }}\updater.exe" `
-                    -Destination "${{ env.RELEASE_DIR }}\updater.exe" `
-                    -Force
+          $updaterExe = Join-Path "${{ env.RELEASE_DIR }}" "updater.exe"
+          if (-not (Test-Path -LiteralPath $updaterExe)) {
+            throw "No se generó updater.exe en $updaterExe durante CMake INSTALL"
+          }
+          $verInfo = (Get-Item -LiteralPath $updaterExe).VersionInfo
+          Write-Host "✅ updater.exe C++ verificado ($((Get-Item $updaterExe).Length) bytes, Product=$($verInfo.ProductName), Company=$($verInfo.CompanyName))"
 
       # ─── 7. GENERAR MANIFIESTO OTA Y EMPAQUETAR EN ZIP ──
       - name: 🗜️ Crear Manifiesto OTA y ZIP del Release

@@ -358,97 +358,6 @@ Future<SharedPreferences> _getSafeSharedPreferences() async {
   }
 }
 
-/// Actualiza silenciosamente en clientes de producción el acceso directo del Escritorio
-/// (ej. "Sistema POS.lnk" -> "Caja4U.lnk") manteniendo intacto el destino Sistema_POS.exe,
-/// y refresca la caché de íconos de Windows.
-void _migrateWindowsDesktopShortcutAndIconCache() {
-  if (!Platform.isWindows) return;
-  try {
-    final exePath = Platform.resolvedExecutable;
-    final exeDir = p.dirname(exePath);
-    final icoCandidate = p.join(exeDir, 'app_icon.ico');
-    final iconTarget = File(icoCandidate).existsSync() ? icoCandidate : exePath;
-
-    final psContent = r'''
-$ErrorActionPreference = 'SilentlyContinue'
-$exePath = $env:CAJA4U_EXE_PATH
-$iconPath = $env:CAJA4U_ICON_PATH
-$wsh = New-Object -ComObject WScript.Shell
-$folders = @(
-  [Environment]::GetFolderPath('Desktop'),
-  [Environment]::GetFolderPath('CommonDesktopDirectory'),
-  [Environment]::GetFolderPath('Programs'),
-  [Environment]::GetFolderPath('CommonPrograms')
-) | Select-Object -Unique
-
-foreach ($dir in $folders) {
-  if (-not $dir -or -not (Test-Path -LiteralPath $dir)) { continue }
-  Get-ChildItem -LiteralPath $dir -Filter '*.lnk' -Recurse | ForEach-Object {
-    $lnk = $_
-    $sc = $wsh.CreateShortcut($lnk.FullName)
-    if ($sc.TargetPath -and ($sc.TargetPath -ieq $exePath -or $sc.TargetPath -like '*\Sistema_POS.exe')) {
-      $sc.Description = 'Caja4U - Punto de Venta'
-      if ($iconPath -and (Test-Path -LiteralPath $iconPath)) {
-        $sc.IconLocation = "$iconPath,0"
-      }
-      $sc.Save()
-      if ($lnk.Name -ieq 'Sistema POS.lnk') {
-        $newPath = Join-Path $lnk.DirectoryName 'Caja4U.lnk'
-        if (-not (Test-Path -LiteralPath $newPath)) {
-          Rename-Item -LiteralPath $lnk.FullName -NewName 'Caja4U.lnk' -Force
-        } else {
-          Remove-Item -LiteralPath $lnk.FullName -Force
-        }
-      }
-    } elseif ($lnk.Name -ieq 'Servidor POS.lnk' -or $lnk.Name -ieq 'Servidor Caja4U.lnk') {
-      if ($iconPath -and (Test-Path -LiteralPath $iconPath)) {
-        $sc.IconLocation = "$iconPath,0"
-        $sc.Save()
-      }
-      if ($lnk.Name -ieq 'Servidor POS.lnk') {
-        $newSrvPath = Join-Path $lnk.DirectoryName 'Servidor Caja4U.lnk'
-        if (-not (Test-Path -LiteralPath $newSrvPath)) {
-          Rename-Item -LiteralPath $lnk.FullName -NewName 'Servidor Caja4U.lnk' -Force
-        } else {
-          Remove-Item -LiteralPath $lnk.FullName -Force
-        }
-      }
-    }
-  }
-}
-ie4uinit.exe -ClearIconCache
-ie4uinit.exe -show
-''';
-
-    final tempScript = File(
-      p.join(Directory.systemTemp.path, 'caja4u_brand_migrate.ps1'),
-    );
-    tempScript.writeAsStringSync(psContent, flush: true);
-
-    Process.run(
-      'powershell',
-      [
-        '-NoProfile',
-        '-NonInteractive',
-        '-WindowStyle',
-        'Hidden',
-        '-ExecutionPolicy',
-        'Bypass',
-        '-File',
-        tempScript.path,
-      ],
-      environment: {
-        'CAJA4U_EXE_PATH': exePath,
-        'CAJA4U_ICON_PATH': iconTarget,
-      },
-    ).then((_) {
-      try {
-        if (tempScript.existsSync()) tempScript.deleteSync();
-      } catch (_) {}
-    }).ignore();
-  } catch (_) {}
-}
-
 /// Notificador global para capturar errores fatales no controlados durante el arranque
 /// y mostrar una pantalla de recuperación en lugar de una ventana blanca vacía.
 final ValueNotifier<String?> _globalFatalErrorNotifier = ValueNotifier<String?>(null);
@@ -461,25 +370,11 @@ void main() async {
   // CRÍTICO: Inicialización obligatoria para assets y plugins en desktop
   WidgetsFlutterBinding.ensureInitialized();
 
-  // 1. En Windows Desktop: cerrar cualquier proceso huérfano previo de Sistema_POS.exe (ej. segunda
-  //    ventana abierta en v1.8.5 que no tenía mutex), limpiar .bak-* si el directorio es escribible
+  // 1. En Windows Desktop: limpiar .bak-* residuales si el directorio es escribible
   //    y reconciliar inmediatamente shared_preferences.json antes de que cualquier plugin lo lea.
   if (AppConfig.isDesktop && Platform.isWindows) {
     try {
       final exeDir = File(Platform.resolvedExecutable).parent.path;
-      if (File(p.join(exeDir, 'ota_result.txt')).existsSync()) {
-        Process.runSync(
-          'taskkill',
-          ['/F', '/FI', 'PID ne $pid', '/IM', 'Sistema_POS.exe'],
-          runInShell: false,
-        );
-      } else {
-        Process.run(
-          'taskkill',
-          ['/F', '/FI', 'PID ne $pid', '/IM', 'Sistema_POS.exe'],
-          runInShell: false,
-        ).ignore();
-      }
       OtaStartupChecker.cleanupResidualBackupFilesInDir(exeDir);
     } catch (_) {}
     _sanitizeAndMigrateWindowsSharedPreferencesSync();
@@ -654,15 +549,6 @@ class _AppBootstrapState extends State<AppBootstrap> {
 
       final prefs = await _getSafeSharedPreferences();
 
-      if (AppConfig.isDesktop && Platform.isWindows) {
-        final iconCacheRefreshed =
-            prefs.getBool('caja4u_desktop_brand_v3_migrated') ?? false;
-        if (!iconCacheRefreshed) {
-          _migrateWindowsDesktopShortcutAndIconCache();
-          await prefs.setBool('caja4u_desktop_brand_v3_migrated', true);
-        }
-      }
-
       String localUrl = prefs.getString('pos_api_local') ??
           prefs.getString('pos_api') ??
           AppConfig.kApiBaseUrl;
@@ -702,7 +588,7 @@ class _AppBootstrapState extends State<AppBootstrap> {
 
       // 🔁 RESCUE TRIGGER OTA 🔁
       if (AppConfig.isMobile) {
-        const currentAppVersion = '2.2.6';
+        const currentAppVersion = '2.2.7';
         const rescueSecret = 'pos-rescue-2026-GGLabs';
         final lastVersion = prefs.getString('app_version') ?? '1.0.0';
         if (lastVersion != currentAppVersion) {
@@ -1382,7 +1268,7 @@ class _MainAppState extends State<MainApp> {
             final targetVer = startupOta.version.trim().isNotEmpty &&
                     startupOta.version != 'desconocida'
                 ? startupOta.version.trim()
-                : '2.2.6';
+                : '2.2.7';
             await prefs.setString(
               UpdateService.kPendingBackendOtaTargetPrefKey,
               targetVer,

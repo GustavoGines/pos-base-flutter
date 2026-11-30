@@ -166,12 +166,15 @@ class _LoginScreenState extends State<LoginScreen> with SingleTickerProviderStat
       // igual recibimos `hasLocalServerSplitBrain` / `hasRemoteServerBehindApp` desde la LAN/localhost
       // (y `result.serverChecked == false` impide mostrar falsamente 'AL DÍA').
       final result = await UpdateService().checkUpdate(throwErrors: false);
-      final String? splitBrainVer = result.hasLocalServerSplitBrain
-          ? (result.currentRemoteBackendVersion.isNotEmpty &&
-                  result.currentRemoteBackendVersion != '0.0.0'
+      final String? resolvedVerCandidate =
+          UpdateService.isNumericVersion(result.currentRemoteBackendVersion)
               ? result.currentRemoteBackendVersion
-              : 'anterior')
-          : null;
+              : (UpdateService.isNumericVersion(
+                      UpdateService.lastVerifiedBackendVersion)
+                  ? UpdateService.lastVerifiedBackendVersion
+                  : 'versión anterior');
+      final String? splitBrainVer =
+          result.hasLocalServerSplitBrain ? resolvedVerCandidate : null;
 
       String? remotePendingNotice;
       if (result.isSecondaryLanTerminal &&
@@ -398,10 +401,12 @@ class _LoginScreenState extends State<LoginScreen> with SingleTickerProviderStat
         final result = await UpdateService().checkUpdate(throwErrors: true);
         if (!mounted) return;
         splitBrainVer = result.hasLocalServerSplitBrain
-            ? (result.currentRemoteBackendVersion.isNotEmpty &&
-                    result.currentRemoteBackendVersion != '0.0.0'
+            ? (UpdateService.isNumericVersion(result.currentRemoteBackendVersion)
                 ? result.currentRemoteBackendVersion
-                : 'anterior')
+                : (UpdateService.isNumericVersion(
+                        UpdateService.lastVerifiedBackendVersion)
+                    ? UpdateService.lastVerifiedBackendVersion
+                    : 'versión anterior'))
             : null;
         blockReason = result.otaBlockReason;
         setState(() {
@@ -421,6 +426,18 @@ class _LoginScreenState extends State<LoginScreen> with SingleTickerProviderStat
         }
         if (result.backendUpdate != null && result.backendUpdate!.canAutoUpdate) {
           targetBackend = result.backendUpdate;
+        }
+      }
+
+      // Si el primer chequeo al arrancar sufrió un HTTP 500 aislado y dejó un fallback no numérico,
+      // sondeamos /version-check antes de abrir el diálogo para mostrar la versión exacta (ej. v1.8.5).
+      if (targetBackend != null && !UpdateService.isNumericVersion(splitBrainVer)) {
+        final probed = await UpdateService().probeLocalBackendVersion();
+        if (UpdateService.isNumericVersion(probed)) {
+          splitBrainVer = probed;
+          if (mounted) {
+            setState(() => _localServerSplitBrainBackendVersion = probed);
+          }
         }
       }
 
@@ -494,10 +511,13 @@ class _LoginScreenState extends State<LoginScreen> with SingleTickerProviderStat
   Future<void> _submitPin() async {
     if (_isSubmitting || _isNavigating) return;
     if (_localServerSplitBrainBackendVersion != null) {
+      final serverTag = UpdateService.formatVersionTag(
+        _localServerSplitBrainBackendVersion,
+      );
       setState(() {
         _pin = '';
         _errorDetail =
-            'El Servidor Local sigue en v$_localServerSplitBrainBackendVersion mientras la App ya está en v$_appVersion. Completá la actualización del Servidor antes de ingresar.';
+            'El Servidor Local sigue en $serverTag mientras la App ya está en v$_appVersion. Completá la actualización del Servidor antes de ingresar.';
       });
       return;
     }
@@ -954,7 +974,7 @@ class _LoginScreenState extends State<LoginScreen> with SingleTickerProviderStat
                               mainAxisSize: MainAxisSize.min,
                               children: [
                                 Text(
-                                  'Actualización del Servidor Local pendiente (v$_localServerSplitBrainBackendVersion → v$_appVersion). Sincronizá la Base de Datos antes de operar.',
+                                  'Actualización del Servidor Local pendiente (${UpdateService.formatVersionTag(_localServerSplitBrainBackendVersion)} → v$_appVersion). Sincronizá la Base de Datos antes de operar.',
                                   style: TextStyle(
                                     color: Colors.amber.shade900,
                                     fontSize: 12,
@@ -1152,7 +1172,9 @@ class _LoginScreenState extends State<LoginScreen> with SingleTickerProviderStat
                                     Icon(Icons.warning_amber_rounded, size: 14, color: Colors.amber.shade800),
                                     const SizedBox(width: 2),
                                     Text(
-                                      'SERVIDOR v$_localServerSplitBrainBackendVersion',
+                                      UpdateService.formatServerBadgeLabel(
+                                        _localServerSplitBrainBackendVersion,
+                                      ),
                                       style: TextStyle(color: Colors.amber.shade900, fontSize: 10, fontWeight: FontWeight.bold),
                                     ),
                                   ] else if (_updateCheckCompleted && _frontendUpdate == null && _backendUpdate == null) ...[

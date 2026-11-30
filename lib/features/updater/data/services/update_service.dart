@@ -321,6 +321,76 @@ class UpdateService {
     return raw?.trim().toLowerCase() == 'beta' ? 'beta' : 'stable';
   }
 
+  /// Indica si una cadena de versión comienza con un dígito SemVer válido (ej. `1.8.5`, `v2.2.7`).
+  static bool isNumericVersion(String? raw) {
+    var clean = (raw ?? '').trim();
+    if (clean.startsWith('v') || clean.startsWith('V')) {
+      clean = clean.substring(1).trim();
+    }
+    if (clean.isEmpty || clean == '0.0.0') return false;
+    return RegExp(r'^\d').hasMatch(clean);
+  }
+
+  /// Formatea de forma segura una etiqueta de versión anteponiendo `v` únicamente si comienza con dígito,
+  /// devolviendo [fallback] (`"versión anterior"`) en cualquier otro caso (jamás produce `"vanterior"`).
+  static String formatVersionTag(
+    String? raw, {
+    String fallback = 'versión anterior',
+  }) {
+    var clean = (raw ?? '').trim();
+    if (clean.startsWith('v') || clean.startsWith('V')) {
+      clean = clean.substring(1).trim();
+    }
+    if (clean.isEmpty || clean == '0.0.0' || !RegExp(r'^\d').hasMatch(clean)) {
+      return fallback;
+    }
+    return 'v$clean';
+  }
+
+  /// Formatea el texto del badge superior de desfase de servidor en `LoginScreen`
+  /// (ej. `"SERVIDOR v1.8.5"`, o `"SERVIDOR DESFASADO"` si aún no respondió una versión numérica).
+  static String formatServerBadgeLabel(String? raw) {
+    if (!isNumericVersion(raw)) {
+      return 'SERVIDOR DESFASADO';
+    }
+    final clean = raw!.trim().replaceFirst(RegExp(r'^[vV]'), '').trim();
+    return 'SERVIDOR v$clean';
+  }
+
+  /// Sondea rápidamente `/version-check` (hasta 3 intentos con pausa corta) para refrescar
+  /// la versión numérica real del servidor local (ej. `"1.8.5"`) si el primer intento al arrancar
+  /// había sufrido un `HTTP 500` transitorio.
+  Future<String?> probeLocalBackendVersion({SharedPreferences? prefsOverride}) async {
+    final prefs = prefsOverride ?? await SharedPreferences.getInstance();
+    final currentApiUrl = prefs.getString('pos_api') ?? AppConfig.kApiBaseUrl;
+    final pause = _testHttpClient != null
+        ? const Duration(milliseconds: 5)
+        : const Duration(milliseconds: 400);
+
+    for (int attempt = 1; attempt <= 3; attempt++) {
+      try {
+        final uri = Uri.parse(
+          '$currentApiUrl/version-check?t=${DateTime.now().millisecondsSinceEpoch}_probe_$attempt',
+        );
+        final res = await _httpGet(uri, timeout: const Duration(seconds: 4));
+        if (res.statusCode == 200) {
+          final data = json.decode(res.body);
+          final ver = data['version']?.toString().trim() ?? '';
+          if (isNumericVersion(ver)) {
+            lastVerifiedBackendVersion = ver;
+            return ver;
+          }
+        }
+      } catch (_) {}
+      if (attempt < 3) {
+        await Future<void>.delayed(pause);
+      }
+    }
+    return isNumericVersion(lastVerifiedBackendVersion)
+        ? lastVerifiedBackendVersion
+        : null;
+  }
+
   /// Compara dos cadenas SemVer (`MAJOR.MINOR.PATCH`, ignorando prefijo `v` y sufijos `+build`/`-pre`).
   /// Retorna `< 0` si `a < b`, `0` si son equivalentes o alguna no es SemVer válida, y `> 0` si `a > b`.
   static int compareSemver(String a, String b) {

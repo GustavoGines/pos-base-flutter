@@ -2,6 +2,11 @@
 Todos los cambios notables de la aplicación de caja (Flutter/Windows/Android) están documentados aquí.
 
 
+## [2.2.7] - 2026-11-30
+### Arquitectura OTA Nativa Definitiva (`v1.8.5 -> v2.2.7+` sin Scripts `.ps1` ni AOT `dart compile exe`)
+- **Fase 2 Integrada en `Sistema_POS.exe` (`BackendOtaInstallerService`):** La actualización del Servidor Local corre ahora 100% dentro de la aplicación mediante un `Isolate` secundario y llamadas Win32 FFI (`CreateProcessW` con `CREATE_NO_WINDOW`), eliminando por completo `updater.exe` y `_ota_launcher_*.ps1` en Fase 2, aprovechando el token elevado heredado sin UAC extra, purgando `bootstrap/cache/*.php` antes de `artisan`, reportando avance continuo y mostrando la confirmación final en pantalla con botón **Continuar**.
+- **Nuevo `updater.exe` Nativo C++17 MSVC (`SUBSYSTEM:WINDOWS`) y Fin de Scripts en `%TEMP%`:** Reemplazo definitivo del compilado `dart compile exe` por un ejecutable GUI C++17 nativo integrado en CMake con recursos corporativos `Dev4U / Caja4U`, invocación directa por `ShellExecuteExW("runas")`, actualización de accesos directos vía COM `IShellLinkW` (eliminando `caja4u_brand_migrate.ps1`) y corrección del etiquetado de versión (`SERVIDOR v1.8.5` / `versión anterior`, jamás `vanterior`).
+
 ## [2.2.6] - 2026-11-30
 ### Cierre Limpio de Fase 2 OTA (`v1.8.5 -> v2.2.6`), Consola Oculta en Backend y Progreso Continuo
 - **Purga Previa de `bootstrap/cache` en `updater.exe`:** Eliminación en `dart:io` puro de manifiestos cacheados previos (`packages.php`, `services.php`, `config.php`, `routes*.php`) antes de invocar `php artisan`, evitando bloqueos por paquetes de desarrollo heredados (`Laravel\Pail`) al migrar desde `v1.8.5`.
